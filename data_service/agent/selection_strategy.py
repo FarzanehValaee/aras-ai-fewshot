@@ -2,14 +2,19 @@
 
 Every strategy sees the same pool and the same k. Pool rows are not created
 or rewritten here. ``full`` is the router: keep the predicted skeleton class,
-then rank by skeleton similarity. The other four change only that choice.
+then rank by skeleton similarity. ``hybrid_skeleton_jaccard`` is Method 5:
+skeleton match first, then question Jaccard until k is full. The other
+strategies change only the choice among the shared pool.
 """
 
 from __future__ import annotations
 
 import random
+import re
 import threading
 from typing import Any
+
+_TOKEN = re.compile(r"[A-Za-z0-9_]+")
 
 from repro_config import load as load_repro_config
 from data_service.agent.fewshot_skeleton import (
@@ -28,7 +33,9 @@ STRATEGIES = (
     "global_skeleton",
     "class_only_random",
     "random",
+    "jaccard",
     "gold_class_oracle",
+    "hybrid_skeleton_jaccard",
 )
 OFFICIAL_LABELS = frozenset({"easy", "medium", "hard", "extra"})
 
@@ -110,6 +117,38 @@ def select_fewshots(
     elif name == "random":
         picked = _sample([row[1] for row in ranked], limit, seed, question, name)
         allowed_n = scanned_all
+    elif name == "jaccard":
+        picked = _take_jaccard(question, examples, limit, skip=exclude_ids)
+        allowed_n = scanned_all
+    elif name == "hybrid_skeleton_jaccard":
+        from data_service.agent.hybrid_retrieval import retrieve_hybrid_skeleton_jaccard
+
+        picked, hybrid_meta = retrieve_hybrid_skeleton_jaccard(
+            question,
+            examples,
+            k=limit,
+            draft_sql=draft_sql,
+            catalog=catalog,
+        )
+        allowed_n = scanned_all
+        _tls.meta = {
+            "selection_strategy": name,
+            "predicted_class": _class_label(classes),
+            "gold_hardness": gold,
+            "selected_fewshot_ids": [
+                int(ex.id) for ex in picked if getattr(ex, "id", None) is not None
+            ],
+            "similarity_scores": list(hybrid_meta.get("scores") or []),
+            "num_candidates_scanned": {
+                "with_class_filter": allowed_n,
+                "without_class_filter": scanned_all,
+            },
+            "skeleton_predicted": _draft_public(draft_sql),
+            "skeleton_hits": int(hybrid_meta.get("skeleton_hits") or 0),
+            "jaccard_fallback_hits": int(hybrid_meta.get("jaccard_fallback_hits") or 0),
+            "retrieval_mode": "hybrid_skeleton_jaccard",
+        }
+        return picked
     elif name == "class_only_random":
         filtered = [row for row in ranked if _in_class(row, classes, oracle=None)]
         picked = _sample([row[1] for row in filtered], limit, seed, question, name)
@@ -129,9 +168,13 @@ def select_fewshots(
         "selected_fewshot_ids": [
             int(ex.id) for ex in picked if getattr(ex, "id", None) is not None
         ],
-        "similarity_scores": _scores_for(picked, ranked)
-        if name in {"full", "global_skeleton", "gold_class_oracle"}
-        else [None] * len(picked),
+        "similarity_scores": (
+            _jaccard_scores(question, picked)
+            if name == "jaccard"
+            else _scores_for(picked, ranked)
+            if name in {"full", "global_skeleton", "gold_class_oracle"}
+            else [None] * len(picked)
+        ),
         "num_candidates_scanned": {
             "with_class_filter": allowed_n,
             "without_class_filter": scanned_all,
@@ -188,6 +231,52 @@ def _in_class(row: tuple, classes: set[str] | None, oracle: str | None) -> bool:
     if classes is None:
         return True
     return skeleton.band in classes
+
+
+def _question_tokens(text: str) -> frozenset[str]:
+    return frozenset(match.group(0).casefold() for match in _TOKEN.finditer(text or ""))
+
+
+def _jaccard(left: frozenset[str], right: frozenset[str]) -> float:
+    union = left | right
+    if not union:
+        return 0.0
+    return len(left & right) / len(union)
+
+
+def _take_jaccard(
+    question: str,
+    examples: list,
+    limit: int,
+    *,
+    skip: set[int] | None = None,
+) -> list:
+    """Rank pool rows by question-token Jaccard. Same k as the other methods."""
+    if limit <= 0:
+        return []
+    blocked = skip or set()
+    query = _question_tokens(question)
+    scored: list[tuple[float, int, Any]] = []
+    for ex in examples:
+        ex_id = getattr(ex, "id", None)
+        if ex_id is not None and ex_id in blocked:
+            continue
+        sql = (getattr(ex, "ideal_sql", None) or "").strip()
+        uq = (getattr(ex, "user_question", None) or "").strip()
+        if not sql or not uq:
+            continue
+        score = _jaccard(query, _question_tokens(uq))
+        scored.append((score, int(ex_id or 0), ex))
+    scored.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+    return [ex for _score, _ex_id, ex in scored[:limit]]
+
+
+def _jaccard_scores(question: str, picked: list) -> list[float]:
+    query = _question_tokens(question)
+    return [
+        round(_jaccard(query, _question_tokens(getattr(ex, "user_question", "") or "")), 4)
+        for ex in picked
+    ]
 
 
 def _sample(rows: list, k: int, seed: int, question: str, strategy: str) -> list:

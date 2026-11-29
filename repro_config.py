@@ -84,6 +84,11 @@ def _resolve(raw: dict[str, Any]) -> dict[str, Any]:
     bootstrap = dict(_need(raw, "bootstrap"))
     pool_build = _resolve_pool_build(raw)
     baseline_clean = dict(raw.get("baseline_clean") or {})
+    zero_shot_clean = dict(raw.get("zero_shot_clean") or {})
+    random_clean = dict(raw.get("random_clean") or {})
+    jaccard_clean = dict(raw.get("jaccard_clean") or {})
+    deterministic_ring_sql = dict(raw.get("deterministic_ring_sql") or {})
+    deterministic_no_rephrase = dict(raw.get("deterministic_no_rephrase") or {})
     weights = dict(_need(similarity, "feature_weights"))
     scores = dict(_need(icrl, "keyword_scores"))
 
@@ -203,7 +208,80 @@ def _resolve(raw: dict[str, Any]) -> dict[str, Any]:
                 "SQL_ROW_LIMIT",
                 int(baseline_clean.get("row_limit", icrl.get("row_limit", 0))),
             ),
+            "few_shot_k": int(baseline_clean.get("few_shot_k", 5)),
+            "selection_strategy": str(
+                baseline_clean.get("selection_strategy") or "full"
+            ),
+            "disable_fewshots": bool(baseline_clean.get("disable_fewshots", False)),
         },
+        "zero_shot_clean": {
+            "pool": str(zero_shot_clean.get("pool") or ""),
+            "results_dir": str(
+                zero_shot_clean.get("results_dir") or "results/zero_shot_clean"
+            ),
+            "row_limit": int(zero_shot_clean.get("row_limit", icrl.get("row_limit", 0))),
+            "few_shot_k": int(zero_shot_clean.get("few_shot_k", 0)),
+            "disable_fewshots": bool(zero_shot_clean.get("disable_fewshots", True)),
+        },
+        "random_clean": {
+            "pool": str(
+                random_clean.get("pool") or "benchmark/fewshot_pool_strict_en.json"
+            ),
+            "results_dir": str(random_clean.get("results_dir") or "results/random_clean"),
+            "row_limit": int(random_clean.get("row_limit", icrl.get("row_limit", 0))),
+            "few_shot_k": int(random_clean.get("few_shot_k", 5)),
+            "selection_strategy": str(random_clean.get("selection_strategy") or "random"),
+            "disable_fewshots": bool(random_clean.get("disable_fewshots", False)),
+        },
+        "jaccard_clean": {
+            "pool": str(
+                jaccard_clean.get("pool") or "benchmark/fewshot_pool_strict_en.json"
+            ),
+            "results_dir": str(
+                jaccard_clean.get("results_dir") or "results/jaccard_clean"
+            ),
+            "row_limit": int(jaccard_clean.get("row_limit", icrl.get("row_limit", 0))),
+            "few_shot_k": int(jaccard_clean.get("few_shot_k", 5)),
+            "selection_strategy": str(
+                jaccard_clean.get("selection_strategy") or "jaccard"
+            ),
+            "disable_fewshots": bool(jaccard_clean.get("disable_fewshots", False)),
+        },
+        "deterministic_ring_sql": _method_profile(
+            deterministic_ring_sql,
+            results_dir="results/deterministic_ring_sql",
+            selection_strategy="hybrid_skeleton_jaccard",
+            use_llm_rephrase=True,
+        ),
+        "deterministic_no_rephrase": _method_profile(
+            deterministic_no_rephrase,
+            results_dir="results/deterministic_no_rephrase",
+            selection_strategy="hybrid_skeleton_jaccard",
+            use_llm_rephrase=False,
+        ),
+    }
+
+
+def _method_profile(
+    node: dict[str, Any],
+    *,
+    results_dir: str,
+    selection_strategy: str,
+    use_llm_rephrase: bool,
+) -> dict[str, Any]:
+    """Method 5 profiles. Static-pool fields used by Methods 1-4 stay elsewhere."""
+    return {
+        "pool": str(node.get("pool") or ""),
+        "results_dir": str(node.get("results_dir") or results_dir),
+        "row_limit": int(node.get("row_limit", 0)),
+        "few_shot_k": int(node.get("few_shot_k", 5)),
+        "selection_strategy": str(node.get("selection_strategy") or selection_strategy),
+        "disable_fewshots": bool(node.get("disable_fewshots", False)),
+        "retrieval_mode": str(
+            node.get("retrieval_mode") or "hybrid_skeleton_jaccard"
+        ),
+        "pool_source": str(node.get("pool_source") or "in_domain_deterministic"),
+        "use_llm_rephrase": bool(node.get("use_llm_rephrase", use_llm_rephrase)),
     }
 
 

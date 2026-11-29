@@ -335,11 +335,13 @@ def retrieve_for_prompt(
     and then only one.
     """
     from data_service.agent.selection_strategy import select_fewshots
+    from repro_config import load as load_repro_config
 
+    strategy = str(load_repro_config().get("selection_strategy") or "full")
     return select_fewshots(
         question,
         examples,
-        strategy="full",
+        strategy=strategy,
         k=top_k,
         draft_sql=draft_sql,
         catalog=catalog,

@@ -213,6 +213,16 @@ def _fewshot_top_k() -> int:
     return max(0, min(int(cfg["k_cap"]), int(getattr(settings, "FEWSHOT_RAG_TOP_K", cfg["k"]))))
 
 
+def _fewshots_enabled() -> bool:
+    """False for Method 1 (zero-shot): k=0 or disable_fewshots."""
+    from repro_config import load as load_repro_config
+
+    cfg = load_repro_config()
+    if bool(cfg.get("disable_fewshots")):
+        return False
+    return _fewshot_top_k() > 0
+
+
 def _list_active_fewshots(source: DataSource) -> list[FewShotExample]:
     if not getattr(source, "pk", None):
         return []
@@ -231,6 +241,8 @@ def _select_fewshots(
     draft_sql: str | None = None,
     exclude: FewShotExample | None = None,
 ) -> list[FewShotExample]:
+    if not _fewshots_enabled():
+        return []
     pool = examples if examples is not None else _list_active_fewshots(source)
     if not pool:
         return []
@@ -537,7 +549,7 @@ def _run_query(
             "Do not default to DESC unless the user asked for top/highest.\n"
         )
 
-    few = _fewshot_match(source, q)
+    few = _fewshot_match(source, q) if _fewshots_enabled() else None
     sql_raw = few.ideal_sql if few else None
     llm_used = False
     retrieved_n = 0
@@ -550,7 +562,7 @@ def _run_query(
     notify(progress, "sql_generate", "running")
     if not sql_raw:
         llm_used = True
-        examples = _list_active_fewshots(source)
+        examples = _list_active_fewshots(source) if _fewshots_enabled() else []
         try:
             if not examples:
                 sql_raw = _complete_sql(
