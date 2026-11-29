@@ -32,4 +32,4 @@ runs/
 eval_results/
 
 # datasets not part of this slice
-data/spider/
+/data/
