@@ -3,11 +3,10 @@
 import sqlite3
 from collections import Counter
 
-from sqlparse import parse
 
-from ..backends.sqlite import execute
-from . import predicted_sql, prediction_counts
-from .bird import results_match
+from aras_text2sql.database import execute
+from aras_text2sql.evaluation import predicted_sql, prediction_counts
+from aras_text2sql.evaluation.bird import results_match
 
 
 def sqlite_rows_equal(actual, expected, *, ordered=False):
@@ -35,6 +34,7 @@ def _score_row(dataset, row, ref, timeout):
         return {**result, "score": int(results_match(actual, expected))}
     ordered = ref["ordered"]
     if ordered is None:
+        from sqlparse import parse
         ordered = any(token.normalized == "ORDER BY"
                       for stmt in parse(ref["gold_sql"]) for token in stmt.tokens)
     return {**result, "score": int(sqlite_rows_equal(actual, expected, ordered=ordered))}

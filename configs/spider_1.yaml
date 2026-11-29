@@ -4,7 +4,6 @@ evaluator: local_sqlite
 suite_dir: data/evaluators/spider_test_suite
 experiment:
   profiles_file: profiles.yaml
-  model: gapgpt-gpt-4o-mini
   seed: 42
   k: 5
   k_cap: 5
@@ -13,7 +12,7 @@ experiment:
   temperature:
     sql: 0.1
     planner: 0.1
-    grounding: 0.2
+    grounding: 0.2  # retained for old config compatibility; not used
   similarity:
     feature_weights:
       agg_overlap: 1

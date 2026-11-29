@@ -3,6 +3,7 @@ zero_shot_clean:
   strategy: none
 baseline_clean:
   pool_source: static
+  question_generation: original
   pool: assets/pools/fewshot_pool_strict_en.json
   strategy: full
   k: 5
@@ -16,7 +17,11 @@ deterministic_ring_sql:
   pool_source: in_domain_deterministic
   strategy: hybrid_skeleton_jaccard
   k: 5
-  rephrase: true
+  question_generation: llm_rephrase
 deterministic_no_rephrase:
   extends: deterministic_ring_sql
-  rephrase: false
+  question_generation: template
+
+deterministic_llm_direct:
+  extends: deterministic_ring_sql
+  question_generation: llm_direct

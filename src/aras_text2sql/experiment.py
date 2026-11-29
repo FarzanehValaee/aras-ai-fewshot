@@ -5,20 +5,20 @@ import subprocess
 from pathlib import Path
 from time import perf_counter
 
-from .artifacts import file_hash, fingerprint, new_run_id, write_json, write_jsonl
-from .config import load, use_settings
-from .datasets import ROOT, Dataset, catalog_from_spider, read_json
-from .evaluation import aligned_predictions, dataset_for_run
-from .evaluation.bird import export_bird, run_bird
-from .evaluation.local_sqlite import local_sqlite
-from .evaluation.spider_1 import export_test_suite, run_test_suite
-from .evaluation.spider_2_lite import export_sql, run_lite
-from .inference import Inference
-from .inference.prompts import PROMPT_VERSION
-from .pools import Pools, profile_settings
-from .reporting import report
-from .retrieval import inspect
-from .run_state import RunState, run_lock
+from aras_text2sql.artifacts import file_hash, fingerprint, new_run_id, write_json, write_jsonl
+from aras_text2sql.config import load, use_settings
+from aras_text2sql.datasets import ROOT, Dataset, catalog_from_spider, read_json
+from aras_text2sql.evaluation import aligned_predictions, dataset_for_run
+from aras_text2sql.evaluation.bird import export_bird, run_bird
+from aras_text2sql.evaluation.local_sqlite import local_sqlite
+from aras_text2sql.evaluation.spider_1 import export_test_suite, run_test_suite
+from aras_text2sql.evaluation.spider_2_lite import export_sql, run_lite
+from aras_text2sql.pipeline import Inference
+from aras_text2sql.prompts import PROMPT_VERSION
+from aras_text2sql.pool import Pools, profile_settings
+from aras_text2sql.reporting import report
+from aras_text2sql.retrieval import inspect
+from aras_text2sql.run_state import RunState, run_lock
 
 
 def code_version():
@@ -32,10 +32,7 @@ def code_version():
     root = Path(__file__).resolve().parent
     hashes = {path.relative_to(root).as_posix(): file_hash(path) for path in root.rglob("*.py")}
     generation = {name: digest for name, digest in hashes.items()
-                  if name.partition("/")[0] in {"inference", "retrieval", "pools", "datasets", "backends",
-                                                "config.py", "experiment.py"}
-                  and name not in {"pools/check_leakage.py", "pools/pool_forensics.py",
-                                   "pools/decontaminate_pool.py"}}
+                  if not name.startswith(("audit/", "evaluation/")) and name != "reporting.py"}
     return {"commit": commit, "dirty": dirty, "source_sha256": fingerprint(hashes),
             "prediction_source_sha256": fingerprint(generation)}
 
@@ -55,7 +52,7 @@ class Experiment:
                    pools_from=saved.get("pools_from"), base_pools_from=saved.get("base_pools_from"))
 
     def __init__(self, dataset, profiles, *, limit=None, db_id=None, model=None, router=None,
-                 output_root=ROOT / "runs", pools_from=None, base_pools_from=None, resume=None, retry_failed=False,
+                 output_root=ROOT / "results", pools_from=None, base_pools_from=None, resume=None, retry_failed=False,
                  settings=None, capture_prompts=False):
         self.dataset = dataset
         self.router = router
@@ -66,7 +63,7 @@ class Experiment:
         self.config_path = config["config_path"]
         self.parameters = {"limit": limit, "db_id": db_id}
         self.model = model or config["chat_model"]
-        self.inference_settings = {key: config[key] for key in ("temperature", "k_cap", "mixed_band_cap", "similarity")}
+        self.inference_settings = {key: config[key] for key in ("temperature", "k_cap", "mixed_band_cap", "similarity", "inference", "max_tokens")}
         self.inference_settings["sql_timeout"] = config["sql_timeout"]
         self.inference_settings["capture_prompts"] = capture_prompts
         if router is not None and getattr(router, "base_url", None):
@@ -99,7 +96,7 @@ class Experiment:
                            base_run=self.base_pools_from, retry_failed=retry_failed)
         root = Path(__file__).resolve().parent
         self.pool_code = {key: file_hash(root / path) for key, path in
-                          {"synthesis": "pools/synthetic.py", "rephrase": "pools/rephrase.py"}.items()}
+                          {"synthesis": "sql_generator.py", "rephrase": "question_generation.py"}.items()}
         self.pools.validate_origin(self.model, PROMPT_VERSION, self.pool_code, self.signature["inputs"])
 
     def _signature(self):
@@ -134,13 +131,19 @@ class Experiment:
     def pool(self, name, db_id):
         settings = self.settings[name]
         if self.router is not None and settings["rephrase"]:
-            from .inference.router import use_chat_model
+            from aras_text2sql.llm import use_chat_model
 
             with use_chat_model(self.model):
                 pool = self.pools.get(settings, db_id)
         else:
             pool = self.pools.get(settings, db_id)
         key = db_id if settings["pool_source"] == "in_domain_deterministic" else settings["pool_source"]
+        _ = pool.examples  # prepare example features once per pool, before prediction
+        digest = pool.stats.get("sha256")
+        if digest and pool.rows:
+            feature_path = self.folder / "pool_features" / f"{digest}.json"
+            if not feature_path.exists():
+                write_json(feature_path, pool.feature_rows())
         self.pool_stats.setdefault(name, {})[key] = pool.stats
         return pool
 
@@ -159,8 +162,9 @@ class Experiment:
                 self.pool(name, db_id)
 
     def manifest(self, operation, *, complete=True):
+        write_json(self.folder / "config.json", self.config)
         write_json(self.folder / "manifest.json", {
-            "format_version": 2, "operation": operation, "run_id": self.folder.name,
+            "format_version": 3, "operation": operation, "run_id": self.folder.name,
             "dataset": self.dataset.name, "split": self.dataset.split, "dataset_root": str(self.dataset.root),
             "subset": self.dataset.subset, "evidence": self.dataset.evidence, "release": self.dataset.config["release"],
             "external_knowledge_used": False if self.dataset.name == "spider_2_lite" else None,
@@ -194,7 +198,7 @@ class Experiment:
                     pool = self.pool(name, db_id)
                     rows.append({
                         **case, "question_id": self.dataset.question_id(db_id, case["row_index"]),
-                        **inspect(case["question"], pool.rows, strategy=settings["strategy"],
+                        **inspect(case["question"], pool, strategy=settings["strategy"],
                                   k=settings["k"], seed=settings["seed"], draft_sql=draft_sql,
                                   catalog=catalogs[db_id]),
                     })
@@ -229,9 +233,13 @@ class Experiment:
                     status = "failed" if result.get("error_kind") == "infrastructure" else "done"
                     self.state.save("predict", name, qid, result, status=status)
                 rows.append(result)
+                # SQLite is the durable checkpoint; JSONL is exported after the profile.
         finally:
             if rows:
                 write_jsonl(self.folder / "predictions" / f"{name}.jsonl", rows)
+                write_jsonl(self.folder / "retrieval" / f"{name}.jsonl", [
+                    {key: row.get(key) for key in ("question_id", "draft_sql", "fewshot_ids", "selection")} for row in rows])
+                write_jsonl(self.folder / "errors" / f"{name}.jsonl", [row for row in rows if row.get("error")])
             self.manifest("predict", complete=False)
 
 

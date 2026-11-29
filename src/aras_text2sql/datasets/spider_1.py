@@ -1,6 +1,6 @@
 """Read Spider 1.0 split records and their evaluation references."""
 
-from ..artifacts import read_json
+from aras_text2sql.artifacts import read_json
 
 
 def read_records(path):

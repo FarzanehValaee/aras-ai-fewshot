@@ -1,0 +1,3 @@
+# Related work — reading plan, not a literature review
+
+The PDFs stay in the sibling `Papers/` directory. The user-provided directory list identifies ICRL-RAG, SPS-SQL, SING-SQL, ODIS, Distilled Test Suites, GAZP, MIPRO, SHARP, CASE, RingSQL, DAIL-SQL and Spider. These PDFs were not provided in the archive. Their algorithms and evaluation protocols must be read and verified before implementing or naming paper baselines. The existing profile name `deterministic_ring_sql` is retained for compatibility and does not imply an exact reproduction of RingSQL. No new paper methods were implemented in this refactor.

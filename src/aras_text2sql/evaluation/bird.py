@@ -5,9 +5,9 @@ import re
 import sys
 from pathlib import Path
 
-from ..artifacts import atomic_bytes, file_hash, write_json
-from ..inference.sql_guard import validate_sql
-from . import MISSING_SQL, inline_sql, predicted_sql, prediction_counts, run_evaluator
+from aras_text2sql.artifacts import atomic_bytes, file_hash, write_json
+from aras_text2sql.sql_guard import validate_sql
+from aras_text2sql.evaluation import MISSING_SQL, inline_sql, predicted_sql, prediction_counts, run_evaluator
 
 
 def results_match(actual, expected):

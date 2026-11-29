@@ -5,8 +5,8 @@ import subprocess
 from collections import defaultdict
 
 
-from ..artifacts import atomic_bytes, fingerprint, read_json, read_jsonl
-from ..datasets import ROOT, Dataset, valid_database_id
+from aras_text2sql.artifacts import atomic_bytes, fingerprint, read_json, read_jsonl
+from aras_text2sql.datasets import ROOT, Dataset, valid_database_id
 
 
 def prediction_files(run):

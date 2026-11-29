@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-from .artifacts import fingerprint
+from aras_text2sql.artifacts import fingerprint
 
 
 def project_root():
@@ -51,7 +51,7 @@ def load(path=None):
     active = _SETTINGS.get()
     if path is None and active is not None:
         return active
-    from .retrieval.strategies import STRATEGIES
+    from aras_text2sql.retrieval import STRATEGIES
 
     source = Path(path or ROOT / "configs" / "spider_1.yaml").resolve()
     defaults = dataset_config("spider_1")["experiment"]
@@ -59,6 +59,7 @@ def load(path=None):
     profiles_path = source.parent / study["profiles_file"]
     if not profiles_path.is_file() and not Path(study["profiles_file"]).is_absolute():
         profiles_path = ROOT / "configs" / study["profiles_file"]
+    model_cfg = read_yaml(ROOT / "configs" / "models.yaml")
     raw_profiles = read_yaml(profiles_path)
     profiles = {}
     for name, values in raw_profiles.items():
@@ -74,19 +75,23 @@ def load(path=None):
             raise ValueError(f"Invalid pool source or selector in profile {name}")
         if (kind == "none") != (strategy == "none") or (kind == "static" and not recipe.get("pool")):
             raise ValueError(f"Inconsistent pool settings in profile {name}")
-        if recipe.get("rephrase") and kind != "in_domain_deterministic":
-            raise ValueError(f"Only synthetic pools can be rephrased in profile {name}")
+        mode = recipe.get("question_generation", "original" if kind in {"static", "none"} else ("llm_rephrase" if recipe.get("rephrase") else "template"))
+        if mode not in {"original", "template", "llm_rephrase", "llm_direct"}:
+            raise ValueError(f"Unknown question_generation in {name}: {mode}")
+        if (kind == "in_domain_deterministic") != (mode != "original"):
+            raise ValueError(f"Original uses existing labeled examples; synthetic pools require a generated question in {name}.")
         profiles[name] = {
             "pool_source": kind, "strategy": strategy, "pool": recipe.get("pool", ""),
             "k": 0 if kind == "none" else int(recipe.get("k", study["k"])),
-            "rephrase": bool(recipe.get("rephrase", False)),
+            "question_generation": mode,
+            "rephrase": mode in {"llm_rephrase", "llm_direct"},
         }
         if profiles[name]["k"] < 0:
             raise ValueError(f"Negative k in profile {name}")
     if set(PROFILES) - profiles.keys():
         raise ValueError("profiles.yaml must define the six paper profiles.")
     resolved = {
-        "chat_model": os.environ.get("SPIDER_CHAT_MODEL") or str(study["model"]),
+        "chat_model": os.environ.get("SPIDER_CHAT_MODEL") or str(study.get("model", model_cfg["model"])),
         "seed": int(os.environ.get("SPIDER_EVAL_SEED") or study["seed"]),
         "k": int(os.environ.get("FEWSHOT_RAG_TOP_K") or study["k"]),
         "k_cap": int(study["k_cap"]),
@@ -95,6 +100,8 @@ def load(path=None):
         "similarity": study["similarity"],
         "sql_timeout": int(os.environ.get("SQL_TIMEOUT_SECONDS") or study["sql_timeout"]),
         "profiles": profiles,
+        "max_tokens": int(study.get("max_tokens", model_cfg["max_tokens"])),
+        "inference": {**{"planner": True, "repair": True, "schema_slicing": True, "ranking_hint": True}, **study.get("inference", {})},
     }
     if min(resolved[key] for key in ("k", "k_cap", "mixed_band_cap")) < 0 or resolved["sql_timeout"] < 1:
         raise ValueError("Experiment limits are out of range.")

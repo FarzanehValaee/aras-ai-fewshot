@@ -3,9 +3,9 @@
 import csv
 from io import StringIO
 
-from .artifacts import atomic_bytes, fingerprint, new_run_id, read_json, write_json
-from .evaluation import prediction_counts, read_prediction_cohort
-from .run_state import run_lock
+from aras_text2sql.artifacts import atomic_bytes, fingerprint, new_run_id, read_json, write_json
+from aras_text2sql.evaluation import prediction_counts, read_prediction_cohort
+from aras_text2sql.run_state import run_lock
 
 
 def _pool_costs(run, manifest):
@@ -78,4 +78,57 @@ def _report(run):
     content = handle.getvalue().encode("utf-8")
     atomic_bytes(folder / "comparison.csv", content)
     atomic_bytes(run / "reports" / "comparison.csv", content)
+    _paper_exports(folder, comparison, names, metric_columns)
     return folder
+
+
+def _paper_exports(folder, comparison, evaluators, metric_columns):
+    """Export existing metrics only. Missing scores stay missing, never zero."""
+    columns = ["profile", "total_questions", "generated_sql_count", "seconds_per_question"]
+    rows = []
+    for row in comparison:
+        values = [row.get(key) for key in columns]
+        for evaluator in evaluators:
+            values.append(row["evaluators"].get(evaluator, {}).get("execution_accuracy"))
+        rows.append(values)
+    headers = columns + [f"{name}: EX" for name in evaluators]
+    def cell(value):
+        return "—" if value is None else (f"{value:.4f}" if isinstance(value, float) else str(value))
+    md = ["# Saved experiment comparison", "", "Accuracy is a fraction (0–1); missing scores are not evaluated.", "",
+          "| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
+    md.extend("| " + " | ".join(cell(v).replace("|", "\\|") for v in row) + " |" for row in rows)
+    atomic_bytes(folder / "comparison.md", ("\n".join(md) + "\n").encode("utf-8"))
+    try:
+        import pandas as pd
+        frame = pd.DataFrame(rows, columns=headers)
+        latex = frame.to_latex(index=False, escape=True, na_rep="--", float_format="%.4f")
+        atomic_bytes(folder / "comparison.tex", latex.encode("utf-8"))
+    except ImportError:
+        pass
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return
+    figures = folder / "figures"
+    figures.mkdir(exist_ok=True)
+    series = [("latency", "Seconds per question", [(r["profile"], r["seconds_per_question"]) for r in comparison])]
+    for name in evaluators:
+        series.append((name + "_ex", "Execution accuracy (%)", [(r["profile"],
+            100 * r["evaluators"][name]["execution_accuracy"] if r["evaluators"].get(name, {}).get("execution_accuracy") is not None else None)
+            for r in comparison]))
+    for slug, label, pairs in series:
+        pairs = [(name, value) for name, value in pairs if value is not None]
+        if not pairs:
+            continue
+        fig, ax = plt.subplots(figsize=(9, max(2.5, 0.5 * len(pairs))))
+        ax.barh([name for name, _ in pairs], [value for _, value in pairs])
+        ax.set_xlabel(label)
+        if slug.endswith("_ex"):
+            ax.set_xlim(0, 100)
+        ax.invert_yaxis()
+        fig.tight_layout()
+        for ext in ("png", "pdf"):
+            fig.savefig(figures / f"{slug}.{ext}", dpi=180, bbox_inches="tight")
+        plt.close(fig)

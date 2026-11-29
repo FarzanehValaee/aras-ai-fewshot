@@ -6,9 +6,9 @@ from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 
-from ..artifacts import read_json
-from ..config import ROOT, dataset_config
-from . import bird, spider_1, spider_2_lite
+from aras_text2sql.artifacts import read_json
+from aras_text2sql.config import ROOT, dataset_config
+from aras_text2sql.datasets import bird, spider_1, spider_2_lite
 
 
 @dataclass(frozen=True)
@@ -114,7 +114,7 @@ class Dataset:
 
     def schemas(self, db_ids=None):
         if self.name == "spider_2_lite":
-            from ..backends.sqlite import sqlite_metadata
+            from aras_text2sql.database import sqlite_metadata
 
             return {db_id: sqlite_metadata(self.database(db_id), db_id) for db_id in db_ids or ()}
         return {entry["db_id"]: entry for entry in read_json(self.paths.tables)}

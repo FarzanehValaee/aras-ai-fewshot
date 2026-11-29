@@ -4,12 +4,12 @@ import argparse
 import json
 from pathlib import Path
 
-from .config import PROFILES, dataset_config, load
+from aras_text2sql.config import PROFILES, dataset_config, load
 
-from .datasets import ROOT, Dataset, check, read_json
-from .experiment import Experiment, run_group, score
-from .inference import configured_router, load_environment
-from .reporting import report
+from aras_text2sql.datasets import ROOT, Dataset, check, read_json
+from aras_text2sql.experiment import Experiment, run_group, score
+from aras_text2sql.pipeline import configured_router, load_environment
+from aras_text2sql.reporting import report
 
 
 def _study_options(parser):
@@ -18,7 +18,7 @@ def _study_options(parser):
     parser.add_argument("--db-id", help="Keep questions for one target database.")
     parser.add_argument("--model", help="Override SPIDER_CHAT_MODEL for this run.")
     parser.add_argument("--config", type=Path, help="Alternate study YAML with an experiment mapping.")
-    parser.add_argument("--output-root", type=Path, default=ROOT / "runs")
+    parser.add_argument("--output-root", type=Path, default=ROOT / "results")
     parser.add_argument("--resume", type=Path, help="Continue a run with the original experiment settings.")
     parser.add_argument("--retry-failed", action="store_true", help="Retry recorded infrastructure failures.")
     parser.add_argument("--base-pools-from", type=Path, help="Reuse validated SQL and regenerate question variants.")
@@ -88,7 +88,7 @@ def main(argv=None):
             saved = read_json(args.resume / "manifest.json") if args.resume else {}
             name = args.dataset or saved.get("dataset", "spider_1")
             if args.command == "build-pool" and (args.from_train or saved.get("operation") == "build-train-pool"):
-                from .pools.static import build_train_pool
+                from aras_text2sql.pool import build_train_pool
 
                 parameters = saved.get("parameters", {})
                 data = Dataset(name, args.split or "train", root=args.data_root or saved.get("dataset_root", ROOT))

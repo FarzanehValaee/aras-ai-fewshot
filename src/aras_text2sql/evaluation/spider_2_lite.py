@@ -7,10 +7,10 @@ import sys
 from io import StringIO
 from pathlib import Path
 
-from ..artifacts import atomic_bytes, file_hash
-from ..backends.sqlite import execute
-from ..datasets.spider_2_lite import dialect
-from . import predicted_sql, prediction_counts, run_evaluator
+from aras_text2sql.artifacts import atomic_bytes, file_hash
+from aras_text2sql.database import execute
+from aras_text2sql.datasets.spider_2_lite import dialect
+from aras_text2sql.evaluation import predicted_sql, prediction_counts, run_evaluator
 
 
 def export_sql(folder, rows):

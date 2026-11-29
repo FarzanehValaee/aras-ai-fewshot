@@ -6,10 +6,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ..artifacts import atomic_bytes
-from ..config import ROOT
-from ..inference.sql_guard import validate_sql
-from . import predicted_sql
+from aras_text2sql.artifacts import atomic_bytes
+from aras_text2sql.config import ROOT
+from aras_text2sql.sql_guard import validate_sql
+from aras_text2sql.evaluation import predicted_sql
 
 
 def _inline_sql(sql):
@@ -73,7 +73,7 @@ def run_test_suite(folder, rows, references, *, suite_dir=None, databases=None, 
     count = int(counts[1].split()[-1])
     if count != len(rows):
         raise RuntimeError(f"Test Suite scored {count} questions, expected {len(rows)}.")
-    from . import prediction_counts
+    from aras_text2sql.evaluation import prediction_counts
 
     return {
         **prediction_counts(rows), "evaluator": "spider_test_suite", "scored_questions": count,
