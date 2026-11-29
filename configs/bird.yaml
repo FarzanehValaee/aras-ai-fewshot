@@ -1,0 +1,10 @@
+release: BIRD Dev 20240627
+default_split: dev
+evaluator: bird_local_sqlite
+evaluator_dir: data/evaluators/bird
+evidence: false
+splits:
+  dev:
+    questions: data/bird/dev_20240627/dev.json
+    tables: data/bird/dev_20240627/dev_tables.json
+    databases: data/bird/dev_20240627/dev_databases

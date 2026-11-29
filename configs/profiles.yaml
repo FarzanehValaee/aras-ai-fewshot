@@ -1,0 +1,22 @@
+zero_shot_clean:
+  pool_source: none
+  strategy: none
+baseline_clean:
+  pool_source: static
+  pool: assets/pools/fewshot_pool_strict_en.json
+  strategy: full
+  k: 5
+random_clean:
+  extends: baseline_clean
+  strategy: random
+jaccard_clean:
+  extends: baseline_clean
+  strategy: jaccard
+deterministic_ring_sql:
+  pool_source: in_domain_deterministic
+  strategy: hybrid_skeleton_jaccard
+  k: 5
+  rephrase: true
+deterministic_no_rephrase:
+  extends: deterministic_ring_sql
+  rephrase: false

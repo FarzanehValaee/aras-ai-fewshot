@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aras-text2sql"
+version = "0.3.0"
+description = "Reproducible few-shot Text-to-SQL experiments"
+requires-python = ">=3.12"
+dependencies = [
+    "PyYAML>=6,<7",
+    "python-dotenv>=1,<2",
+    "openai>=2,<3",
+    "httpx>=0.28,<1",
+    "sqlparse>=0.5,<1",
+]
+
+[project.optional-dependencies]
+notebooks = ["ipykernel>=6", "pandas>=2"]
+evaluation = ["nltk>=3.9", "tqdm>=4", "func-timeout>=4"]
+
+[project.scripts]
+aras-text2sql = "aras_text2sql.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

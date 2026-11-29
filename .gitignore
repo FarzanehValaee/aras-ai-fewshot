@@ -3,6 +3,8 @@
 
 # local env
 .venv/
+.venv-run/
+.venv-research/
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -31,5 +33,5 @@ outputs/
 runs/
 eval_results/
 
-# datasets not part of this slice
+# local datasets and evaluator assets
 /data/
