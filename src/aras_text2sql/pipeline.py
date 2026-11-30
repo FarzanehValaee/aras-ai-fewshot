@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from time import perf_counter
 
 from aras_text2sql.question_generation import items_to_examples
-from aras_text2sql.config import load, read_yaml
+from aras_text2sql.config import load, model_config
 
 from aras_text2sql.datasets import ROOT, catalog_from_spider, schema_description
 from aras_text2sql.retrieval import select
@@ -58,7 +58,7 @@ def configured_router():
         raise RuntimeError("Set ROUTER_API_KEY in the project .env to run live inference.")
     from aras_text2sql.llm import RouterClient
 
-    settings = read_yaml(ROOT / "configs" / "models.yaml")["router"]
+    settings = model_config()["router"]
     return RouterClient(
         base_url=os.environ.get("ROUTER_BASE_URL", settings["base_url"]), token=token,
         connect_timeout=float(os.environ.get("REQUEST_CONNECT_TIMEOUT") or settings["connect_timeout"]),

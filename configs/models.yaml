@@ -1,7 +1,0 @@
-model: gapgpt-gpt-4o-mini
-max_tokens: 800  # legacy value; Router omits values below 1024
-router:
-  base_url: http://127.0.0.1:8101
-  connect_timeout: 5
-  read_timeout: 120
-  max_retries: 0

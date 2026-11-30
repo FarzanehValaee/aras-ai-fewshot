@@ -141,7 +141,7 @@ def check(dataset, *, limit=None, evaluator=None, suite_dir=None, suite_database
     output["local_ready"] = all((output["questions_present"], output["schemas_present"],
                                  not output["missing_databases"], not output["cloud_backends"]))
     if dataset.name == "spider_1":
-        suite = suite_dir or dataset.root / dataset.config["suite_dir"]
+        suite = suite_dir or dataset.root / dataset.config["evaluator_dir"]
         output["official_evaluator_installed"] = (suite / "evaluation.py").is_file() and (suite / "exec_eval.py").is_file()
         output["distilled_database_directory_present"] = (suite_databases or suite / "database").is_dir()
     if dataset.name == "spider_2_lite":

@@ -1,3 +1,0 @@
-# Experiment protocol (current, not final paper protocol)
-
-Start with Spider 1.0 Dev and small limits. Use the existing profile recipes and keep k, question cohort, model and settings recorded. The default inference helpers are enabled; no new controlled-vs-enhanced experiment protocol or ablation matrix has been introduced. Use a new run when changing code/config. Freeze method settings before held-out evaluation; BIRD and Spider 2.0-Lite are preserved for later work. Do not use held-out reference SQL for generation or retrieval. A separate official Train export remains available but is not the default bank.

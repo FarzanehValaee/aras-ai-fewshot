@@ -1,37 +1,35 @@
-# secrets
+# Local credentials and virtual environment
 .env
-
-# local env
 .venv/
-.venv-run/
-.venv-research/
-__pycache__/
-*.py[cod]
-*.egg-info/
-build/
-dist/
 
-# test / type / lint caches
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-htmlcov/
+# Local datasets and upstream evaluators
+/data/
 
-# logs and junk
-*.log
-*.tmp
-*.bak
-.DS_Store
-Thumbs.db
-.ipynb_checkpoints/
-
-# generated eval outputs (keep scripts; ignore run artifacts)
+# Experiment outputs
 results/
 logs/
 outputs/
 runs/
 eval_results/
 
-# local datasets and evaluator assets
-/data/
+# Python caches and build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Test, type-checking, and lint artifacts
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Editor, notebook, and temporary files
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.bak

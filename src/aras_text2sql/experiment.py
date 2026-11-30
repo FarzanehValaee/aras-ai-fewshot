@@ -299,7 +299,7 @@ def _score(run, evaluator, dataset, split, export_only, suite_dir, suite_databas
             if export_only:
                 continue
             summary = run_test_suite(out, rows, references,
-                                     suite_dir=suite_dir or data.root / data.config["suite_dir"],
+                                     suite_dir=suite_dir or data.root / data.config["evaluator_dir"],
                                      databases=suite_databases)
         summary.update(prediction_sha256=hashes[profile], evaluation_seconds=round(perf_counter() - start, 6))
         write_json(out / "summary.json", summary)

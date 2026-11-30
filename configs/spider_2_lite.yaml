@@ -1,8 +1,5 @@
 release: Spider 2.0-Lite
-default_split: lite
 evaluator: spider_2_lite_export
-default_subset: sqlite
-resources: data/spider_2/spider2-lite/resource
 evaluator_dir: data/spider_2/spider2-lite/evaluation_suite
 splits:
   lite:
