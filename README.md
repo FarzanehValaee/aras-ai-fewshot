@@ -1,112 +1,176 @@
-# ARAS Few-shot Text-to-SQL
+# ARAS Few-shot Text-to-SQL v0.6.0
+
+A sequential, reproducible research pipeline for Spider 1. Five methods share
+the same final SQL prompt and full schema. The difficulty-aware Skeleton rules,
+hybrid scores, 14 SQL template families and question generation prompts are
+preserved from the preceding version.
 
 ## Install (Windows Command Prompt)
 
-Install Python 3.12 or later, then run these commands from the project root. If you installed a newer version, replace `-3.12` with its version flag.
+Run from the project root, using Python 3.12 or later. If the existing virtual
+environment is already active, skip activation. Do not overwrite an existing .env.
 
-```bat
-py -3.12 -m venv .venv
-.venv\Scripts\activate.bat
-python -m pip install -e ".[notebooks,evaluation]"
-python -m aras_text2sql --help
-```
+    .venv\Scripts\activate.bat
+    python -m pip install -e ".[evaluation]"
+    python -m unittest discover -s tests -v
 
-If your prompt starts with `(.venv)`, use the `python` commands directly. In a new Command Prompt window, activate the existing environment from the project root with `.venv\Scripts\activate.bat`.
+For a new environment: py -3.12 -m venv .venv
 
-- **Notebooks** — Select the `.venv` kernel in VS Code or run `python -m jupyterlab`.
-- **Live model calls** — Copy `.env.example` to `.env` and set your Router URL, API key, and model.
+Copy .env.example to .env if needed; configure ROUTER_BASE_URL and ROUTER_API_KEY.
+The two final model identifiers and the fixed question-generation model are in
+experiments/01_first_run.py. Timeouts default to 120s and 5s if not set.
 
-## Dataset setup
+## Data
 
-### Spider 1.0
+Spider 1: extract [spider_data.zip](https://drive.google.com/file/d/1403EGqzIDoHMdQF4c9Bkyl7dZLZ5Wt6J/view).
+[Spider project](https://yale-lily.github.io/spider#getting-started).
 
-#### Dataset files
+    data/spider_1/spider_data/
+        train_spider.json
+        dev.json
+        test.json
+        tables.json
+        test_tables.json
+        database/<db_id>/<db_id>.sqlite
+        test_database/<db_id>/<db_id>.sqlite
 
-Download `spider_data.zip` and extract it into `data/spider_1/`. The archive creates the `spider_data/` directory shown below. These files are sufficient for `local_sqlite` scoring. [Download `spider_data.zip`](https://drive.google.com/file/d/1403EGqzIDoHMdQF4c9Bkyl7dZLZ5Wt6J/view) · [Spider 1.0 project page](https://yale-lily.github.io/spider#getting-started)
+For evaluator="both", install the [official Test Suite evaluator](https://github.com/taoyds/test-suite-sql-eval)
+and [distilled databases](https://drive.google.com/file/d/1mkCx2GOFIqNesD4y8TDAO1yX1QZORP5w/view).
 
-```text
-data/spider_1/spider_data/
-├── train_spider.json
-├── dev.json
-├── test.json
-├── tables.json
-├── test_tables.json
-├── database/<db_id>/<db_id>.sqlite
-└── test_database/<db_id>/<db_id>.sqlite
-```
+    data/evaluators/spider_test_suite/
+        evaluation.py
+        exec_eval.py
+        database/<db_id>/<db_id>.sqlite
+        database/<db_id>/... additional .sqlite files
 
-#### Official Test Suite
+If NLTK requests tokenizer datasets, install them with
+python -m nltk.downloader punkt punkt_tab.
 
-Install both components to report **Spider Test Suite Accuracy** with `--evaluator spider_test_suite`.
+This release runs Spider 1 only. Keep downloaded BIRD and Spider 2 data for future adapters.
 
-1. **Evaluator code** — Select **Code → Download ZIP** on GitHub. Extract the ZIP and move the contents of its top-level folder into `data/evaluators/spider_test_suite/`. [Official Test Suite evaluator](https://github.com/taoyds/test-suite-sql-eval#setting-up)
-2. **Test Suite databases** — Download and extract `testsuitedatabases.zip`. Place each `<db_id>/` directory under `data/evaluators/spider_test_suite/database/` and keep all its `.sqlite` files. [Download `testsuitedatabases.zip`](https://drive.google.com/file/d/1mkCx2GOFIqNesD4y8TDAO1yX1QZORP5w/view)
+## Experiments
 
-```text
-data/evaluators/spider_test_suite/
-├── evaluation.py
-├── exec_eval.py
-└── database/
-    └── <db_id>/
-        ├── <db_id>.sqlite
-        └── ... (additional .sqlite files)
-```
+Edit SETTINGS in experiments/01_first_run.py. Default: all Spider Dev,
+two LLMs, five methods, K=5, three repetitions. Set limit to 100 for a full
+30-run 100-question comparison. sample_seed fixes the evaluation questions
+across all model/method/repeat combinations. random_seeds controls random
+demonstrations.
 
-### BIRD Dev (2024-06-27)
+    python experiments\01_first_run.py --check
+    python experiments\01_first_run.py
 
-#### Dataset files
+For a smaller smoke test, --pilot uses 100 questions, first model, one repeat,
+local evaluation and a separate output directory.
 
-1. Download `dev.zip` and extract it into `data/bird/`. The archive creates `dev_20240627/`. [Download BIRD `dev.zip`](https://bird-bench.oss-cn-beijing.aliyuncs.com/dev.zip) · [BIRD project page](https://bird-bench.github.io/)
-2. Extract `dev_databases.zip` into `data/bird/dev_20240627/`. Check that each SQLite file is under `dev_databases/<db_id>/`.
+    python experiments\01_first_run.py --pilot --check
+    python experiments\01_first_run.py --pilot
 
-```text
-data/bird/dev_20240627/
-├── dev.json
-├── dev_tables.json
-└── dev_databases/<db_id>/<db_id>.sqlite
-```
+--check validates inputs without API calls. For a new experiment copy the
+experiment script to e.g. experiments/02_k_sensitivity.py and change its settings.
+The script name determines its results directory. run.py is an optional shortcut
+to the first experiment.
 
-#### Official EX evaluator
+## Methods and pools
 
-On GitHub, select **Download raw file** for `evaluation.py` and save it as `data/evaluators/bird/evaluation.py`. Use `--evaluator bird_execution` to score a Dev run with this script. [Official BIRD EX script](https://github.com/AlibabaResearch/DAMO-ConvAI/blob/main/bird/llm/src/evaluation.py)
+| Method | Retrieval | Pool |
+| --- | --- | --- |
+| 01_zero_shot | None | None |
+| 02_random | Seeded random | Spider Train or custom JSON |
+| 03_jaccard | Question token Jaccard | Spider Train or custom JSON |
+| 04_skeleton | Difficulty-aware structural ranking with global backfill | Spider Train or custom JSON |
+| 05_proposed | Skeleton-first ranking and Jaccard fallback | Synthetic target DB examples |
 
-### Spider 2.0-Lite (SQLite subset)
+The conventional pool uses the official Train JSON unless pool_json specifies a
+custom JSON. Target database IDs are excluded. For a Train experiment, sampled
+target DBs are excluded instead. The internal example fields are id, db_id,
+question, sql; input aliases are normalized once. Synthetic rows also store
+template questions, difficulty and generation provenance.
 
-#### Dataset files
+Synthetic pools are normally prepared automatically once per session, from the
+target schema and DB contents only, not target gold answers. To build a pool
+independently for all databases in the configured split:
 
-1. Select **Code → Download ZIP** on GitHub. Extract the ZIP and copy the `spider2-lite/` directory into `data/spider_2/`. It contains the questions, schema resources, evaluator, and reference results. [Official Spider2 repository](https://github.com/xlang-ai/Spider2)
-2. Download and extract the separate SQLite archive. Place the `.sqlite` files directly in `data/spider_2/spider2-lite/resource/databases/spider2-localdb/`. [Download the official Lite SQLite databases](https://drive.google.com/file/d/1coEVsCZq-Xvj9p2TnhBFoFTsY-UoYGmG/view)
+    python prepare_pool.py --experiment experiments/01_first_run.py --output pools/spider1_dev_synthetic.json
 
-```text
-data/spider_2/spider2-lite/
-├── spider2-lite.jsonl
-├── resource/
-│   └── databases/
-│       ├── sqlite/
-│       └── spider2-localdb/<db_id>.sqlite
-└── evaluation_suite/
-    ├── evaluate.py
-    └── gold/
-        ├── spider2lite_eval.jsonl
-        └── exec_result/
-```
+This command resumes interrupted generation or reuses a verified completed pool.
+Its checkpoint is next to the output file. Inspect the JSON and per-db logs, then
+set synthetic_pool_json to "pools/spider1_dev_synthetic.json" in SETTINGS.
+Use a different output name for a different generator or generation setting.
 
-#### Official evaluator
+Pool identity checks generation settings, code, DB contents, schema and DB
+coverage. Changes in k, final LLMs, repeats and limits can reuse the bank.
+Do not edit a frozen bank during an experiment. Ordinary runs also export
+results/<experiment>/<session>/pools/synthetic_pool.json, which covers just
+the DBs selected for that run. Original generation metadata and raw LLM
+responses remain available in each bank.
 
-The default `spider_2_lite_export` mode writes prediction files. To score the SQLite results, use `--evaluator spider_2_lite`. Install `google-cloud-bigquery` in the project environment because the evaluator imports it at startup. SQLite result comparison runs without cloud credentials. [Official Lite evaluator](https://github.com/xlang-ai/Spider2/blob/main/spider2-lite/evaluation_suite/evaluate.py)
+## Source guide
 
-```bat
-python -m pip install google-cloud-bigquery
-```
+| File | Responsibility |
+| --- | --- |
+| experiments/01_first_run.py | Experiment settings |
+| methods.py | Five method entry points |
+| retrieval.py | Random, Jaccard, structural and hybrid ranking |
+| examples.py | Unified few-shot representation and Jaccard |
+| skeleton.py | SQL features, difficulty bands and question patterns |
+| sql_generator.py | 14 deterministic templates and execution validation |
+| question_generation.py | Question prompts, parsing, checks |
+| pools.py / pool_cli.py | Pool creation, loading and independent preparation |
+| runner.py | Sequential experiment flow |
+| run_state.py | SQLite checkpoint and locking |
+| reporting.py | CSV/JSON metrics and summaries |
+| evaluation.py / database.py | Local EX, official evaluator and read-only SQLite |
 
-### Verify the installation
+## Results and timing
 
-From the project root with `.venv` active, run the checks for the benchmarks you downloaded.
+Each session is under results/<experiment>/<timestamp>/, with config.json,
+manifest.json, evaluation_questions.json, state.sqlite3, source_snapshot,
+pools, runs/<model>/<method>/repeat_<n>, summary_runs.csv/json and
+summary_mean.csv/json.
 
-```bat
-python -m aras_text2sql check --dataset spider_1 --split dev
-python -m aras_text2sql check --dataset bird --split dev
-python -m aras_text2sql check --dataset spider_2_lite --split lite --subset sqlite
-```
+Each run has predictions.csv/jsonl, metrics.json, raw api_calls.jsonl and
+api_failures.jsonl if failures occurred. Official evaluator output is in official/.
+Question-level records keep SQL, gold SQL, prompts, few-shots, draft, raw response,
+accuracy, token counts, and timings.
 
-Look for `local_ready: true` and an empty `missing_databases` list.
+| Field | Measurement |
+| --- | --- |
+| draft_sql_generation_seconds | Original draft API time, including reuse; null if absent |
+| retrieval_seconds | Few-shot selection |
+| final_sql_generation_seconds | Original final API time |
+| inference_seconds | Observed online inference through final SQL extraction |
+| logical_latency_seconds | Observed inference plus original cached API durations |
+| predicted_sql_execution_seconds | Predicted SQL execution and fetch; null if skipped |
+| gold_sql_execution_seconds | Gold SQL execution and fetch |
+| evaluation_seconds | Local validation/comparison/preview excluding SQL execution |
+| processing_seconds | Inference plus local scoring |
+| test_suite_seconds | Official evaluator runtime, separately at run level |
+
+Report logical latency for standalone method comparisons; observed latency
+reflects draft reuse and resume. Mean, median, population SD and nearest-rank P95
+are reported at run level and pooled across repetitions. Offline synthetic pool
+preparation is separate from online inference.
+
+elapsed_seconds includes gaps between invocations; active_seconds excludes gaps.
+After an abrupt stop, active time is recoverable through the last committed
+checkpoint. The duplicate wall_seconds field is removed.
+
+Re-run the same script with identical settings to resume. Successful API results
+and completed inference/predictions are checkpointed separately. An interruption
+between an external request and its local commit may require repeating that
+request. The latest complete session leads to a fresh timestamped directory.
+--new explicitly starts a fresh session. Changed code/settings/input fingerprints
+prevent accidental mixing of results.
+
+## Upgrade and verification
+
+Back up or commit your existing project. Replace src/ and experiments/ with the
+new versions (keep any custom experiments backed up and reapply their settings).
+Merge pools/ rather than deleting custom JSON files. Keep data/, results/, .env,
+.venv/ and .git/. Do not resume a partially completed older-code session with
+this release.
+
+The unit tests run without real API requests or Spider files. They include
+regression comparisons to the preceding implementation on a fixed fixture,
+mock Router and evaluator contracts, 30-run resume and independent pool reuse.
+A real Spider/API/evaluator run must still be validated on your machine.

@@ -1,4 +1,6 @@
-"""Durable export of complete artifact files."""
+"""
+Durable export of complete artifact files.
+"""
 
 import hashlib
 import json
@@ -17,11 +19,6 @@ def fingerprint(value):
 
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
-
-
-def read_jsonl(path):
-    with path.open(encoding="utf-8-sig") as handle:
-        return [json.loads(line) for line in handle if line.strip()]
 
 
 def new_run_id():
@@ -53,4 +50,4 @@ def write_json(path, payload):
 
 
 def write_jsonl(path, rows):
-    atomic_bytes(path, "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode())
+    atomic_bytes(path, "".join(json.dumps(row, ensure_ascii=False, default=str) + "\n" for row in rows).encode())

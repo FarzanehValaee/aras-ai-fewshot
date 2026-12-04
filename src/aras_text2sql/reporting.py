@@ -1,134 +1,134 @@
-"""Compare saved predictions and evaluator outputs without datasets or a router."""
+"""
+Export experiment results and compute metrics; no model calls.
+"""
 
 import csv
-from io import StringIO
+import io
+import json
+import math
+import statistics
 
-from aras_text2sql.artifacts import atomic_bytes, fingerprint, new_run_id, read_json, write_json
-from aras_text2sql.evaluation import prediction_counts, read_prediction_cohort
-from aras_text2sql.run_state import run_lock
-
-
-def _pool_costs(run, manifest):
-    output = {"reused_from": manifest.get("pools_from"), "bases": {}, "variants": {}}
-    pool_folder = run / "pools" if (run / "pools").is_dir() else run / "fewshot_pools"
-    for path in sorted(pool_folder.glob("*.json")):
-        if path.name.startswith("static_"):
-            continue
-        stats = read_json(path).get("stats", {})
-        if path.name.endswith("_base.json"):
-            output["bases"][path.stem] = stats
-        else:
-            output["variants"][path.stem] = {
-                key: stats[key] for key in ("size", "mode", "llm_rephrased", "template_fallbacks", "rephrase_seconds")
-                if key in stats
-            }
-    return output
+from .artifacts import atomic_bytes, write_json, write_jsonl
+from .run_state import read_done
 
 
-def report(run):
-    with run_lock(run):
-        return _report(run)
+def group_name(label,method,repeat):
+    return f"{label}/{method}/repeat_{repeat:02d}"
 
 
-def _report(run):
-    manifest_path = run / "manifest.json"
-    manifest = read_json(manifest_path) if manifest_path.is_file() else {}
-    predictions = read_prediction_cohort(run, manifest)
-    metrics = {}
-    for evaluator in (run / "scores").glob("*"):
-        batches = sorted(path for path in evaluator.iterdir() if (path / "batch.json").is_file())
-        if not batches:
-            continue
-        batch = batches[-1]
-        for profile, rows in predictions.items():
-            path = batch / profile / "summary.json"
-            if path.is_file():
-                summary = read_json(path)
-                if summary["prediction_sha256"] == fingerprint(rows):
-                    metrics.setdefault(profile, {})[evaluator.name] = summary
-    comparison = []
-    for profile, rows in predictions.items():
-        times = [row["duration_seconds"] for row in rows if row.get("duration_seconds") is not None]
-        comparison.append({
-            "profile": profile, **prediction_counts(rows),
-            "dataset": manifest.get("dataset"), "split": manifest.get("split"),
-            "subset": manifest.get("subset"), "evidence": manifest.get("evidence"),
-            "external_knowledge_used": manifest.get("external_knowledge_used"),
-            "release": manifest.get("release"), "model": manifest.get("model"),
-            "inference_seconds": round(sum(times), 6) if times else None,
-            "seconds_per_question": round(sum(times) / len(times), 6) if times else None,
-            "evaluators": metrics.get(profile, {}),
-        })
-    folder = run / "reports" / new_run_id()
-    folder.mkdir(parents=True, exist_ok=False)
-    output = {"profiles": comparison, "pool_costs": _pool_costs(run, manifest)}
-    write_json(folder / "comparison.json", output)
-    write_json(run / "reports" / "comparison.json", output)
-    columns = [key for key in comparison[0] if key != "evaluators"]
-    metric_columns = ("scored_questions", "execution_accuracy", "end_to_end_accuracy", "scoring_execution_errors")
-    names = sorted({name for row in comparison for name in row["evaluators"]})
-    handle = StringIO(newline="")
-    writer = csv.DictWriter(handle, columns + [f"{name}_{key}" for name in names for key in metric_columns])
+def csv_file(path, rows):
+    if not rows: return
+    fields=list(dict.fromkeys(k for row in rows for k in row))
+    out=io.StringIO(newline="")
+    writer=csv.DictWriter(out,fieldnames=fields)
     writer.writeheader()
-    for row in comparison:
-        values = {key: row[key] for key in columns}
-        for name, summary in row["evaluators"].items():
-            values.update({f"{name}_{key}": summary.get(key) for key in metric_columns})
-        writer.writerow(values)
-    content = handle.getvalue().encode("utf-8")
-    atomic_bytes(folder / "comparison.csv", content)
-    atomic_bytes(run / "reports" / "comparison.csv", content)
-    _paper_exports(folder, comparison, names, metric_columns)
-    return folder
+    for row in rows:
+        writer.writerow({k:json.dumps(v,ensure_ascii=False,default=str) if isinstance(v,(list,dict)) else v for k,v in row.items()})
+    atomic_bytes(path,out.getvalue().encode("utf-8-sig"))
 
 
-def _paper_exports(folder, comparison, evaluators, metric_columns):
-    """Export existing metrics only. Missing scores stay missing, never zero."""
-    columns = ["profile", "total_questions", "generated_sql_count", "seconds_per_question"]
-    rows = []
-    for row in comparison:
-        values = [row.get(key) for key in columns]
-        for evaluator in evaluators:
-            values.append(row["evaluators"].get(evaluator, {}).get("execution_accuracy"))
-        rows.append(values)
-    headers = columns + [f"{name}: EX" for name in evaluators]
-    def cell(value):
-        return "—" if value is None else (f"{value:.4f}" if isinstance(value, float) else str(value))
-    md = ["# Saved experiment comparison", "", "Accuracy is a fraction (0–1); missing scores are not evaluated.", "",
-          "| " + " | ".join(headers) + " |", "| " + " | ".join(["---"] * len(headers)) + " |"]
-    md.extend("| " + " | ".join(cell(v).replace("|", "\\|") for v in row) + " |" for row in rows)
-    atomic_bytes(folder / "comparison.md", ("\n".join(md) + "\n").encode("utf-8"))
-    try:
-        import pandas as pd
-        frame = pd.DataFrame(rows, columns=headers)
-        latex = frame.to_latex(index=False, escape=True, na_rep="--", float_format="%.4f")
-        atomic_bytes(folder / "comparison.tex", latex.encode("utf-8"))
-    except ImportError:
-        pass
-    try:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:
-        return
-    figures = folder / "figures"
-    figures.mkdir(exist_ok=True)
-    series = [("latency", "Seconds per question", [(r["profile"], r["seconds_per_question"]) for r in comparison])]
-    for name in evaluators:
-        series.append((name + "_ex", "Execution accuracy (%)", [(r["profile"],
-            100 * r["evaluators"][name]["execution_accuracy"] if r["evaluators"].get(name, {}).get("execution_accuracy") is not None else None)
-            for r in comparison]))
-    for slug, label, pairs in series:
-        pairs = [(name, value) for name, value in pairs if value is not None]
-        if not pairs:
-            continue
-        fig, ax = plt.subplots(figsize=(9, max(2.5, 0.5 * len(pairs))))
-        ax.barh([name for name, _ in pairs], [value for _, value in pairs])
-        ax.set_xlabel(label)
-        if slug.endswith("_ex"):
-            ax.set_xlim(0, 100)
-        ax.invert_yaxis()
-        fig.tight_layout()
-        for ext in ("png", "pdf"):
-            fig.savefig(figures / f"{slug}.{ext}", dpi=180, bbox_inches="tight")
-        plt.close(fig)
+def calls_for(state, group):
+    return [{"key": key, "state": status, **payload}
+            for key, status, payload in state.records("call", group) if payload is not None]
+
+
+def latency_stats(values, name):
+    ordered = sorted(values)
+    return {
+        f"mean_{name}_seconds": statistics.mean(ordered),
+        f"median_{name}_seconds": statistics.median(ordered),
+        f"sd_{name}_seconds": statistics.pstdev(ordered),
+        f"p95_{name}_seconds": ordered[math.ceil(0.95 * len(ordered)) - 1],
+    }
+
+
+def inference_stats(actual, logical):
+    return {
+        **latency_stats(actual, "inference"),
+        **latency_stats(logical, "logical_inference"),
+    }
+
+
+def stats(rows):
+    n=len(rows)
+    def average(key):
+        vals=[r[key] for r in rows if r.get(key) is not None]
+        return statistics.mean(vals) if vals else None
+    return {"questions":n,"local_execution_accuracy":sum(r["local_correct"] for r in rows)/n,
+            "executed_rate":sum(r["status"]=="executed" for r in rows)/n,
+            "avg_actual_k":average("actual_k"),"mean_latency_seconds":average("logical_latency_seconds"),
+            "mean_input_tokens":average("input_tokens"),"mean_output_tokens":average("output_tokens"),
+            "mean_llm_calls":average("logical_llm_calls"),
+            "actual_api_calls":sum(r["actual_api_calls"] for r in rows),
+            "total_local_evaluation_seconds":sum(r["evaluation_seconds"] for r in rows),
+            **inference_stats(
+                (r["inference_seconds"] for r in rows),
+                (r["logical_latency_seconds"] for r in rows),
+            ),
+            "underfilled_questions":sum(r["actual_k"]<r["requested_k"] for r in rows)}
+
+
+def failed_calls(state, group):
+    return [{"key": key, **payload} for key, _, payload in state.records("failure", group)]
+
+
+def export_call_logs(state,folder,group):
+    dest=folder/"runs"/group
+    calls=calls_for(state,group)
+    if calls: write_jsonl(dest/"api_calls.jsonl",calls)
+    failures=failed_calls(state,group)
+    if failures: write_jsonl(dest/"api_failures.jsonl",failures)
+
+
+def export_group(state,folder,cases,group):
+    rows=[r for case in cases if (r:=read_done(state,"prediction",group,case["question_id"])) is not None]
+    dest=folder/"runs"/group
+    if rows:
+        write_jsonl(dest/"predictions.jsonl",rows)
+        csv_file(dest/"predictions.csv",rows)
+    export_call_logs(state,folder,group)
+    return rows
+
+
+def export_auxiliary_calls(state, folder):
+    for group in state.groups("call"):
+        if group.startswith("pool/") or "/shared_draft/" in group:
+            export_call_logs(state, folder, group)
+
+
+def summaries(state,folder,s):
+    runs=[]
+    for label,model in s["models"].items():
+        for method in s["methods"]:
+            for repeat in range(1,s["repeats"]+1):
+                group=group_name(label,method,repeat)
+                m=read_done(state,"metrics",group,"all")
+                if m is not None: runs.append(m)
+    csv_file(folder/"summary_runs.csv",runs); write_json(folder/"summary_runs.json",runs)
+    aggregates=[]
+    for label in s["models"]:
+        for method in s["methods"]:
+            subset=[r for r in runs if r["model_label"]==label and r["method"]==method]
+            if not subset: continue
+            a={"model_label":label,"model":s["models"][label],"method":method,"completed_runs":len(subset),
+               "planned_runs":s["repeats"],"k":0 if method=="01_zero_shot" else s["k"]}
+            for key in ("local_execution_accuracy","test_suite_accuracy","executed_rate","avg_actual_k",
+                        "mean_latency_seconds","mean_input_tokens","mean_output_tokens","mean_llm_calls",
+                        "actual_api_calls","elapsed_seconds","active_seconds"):
+                v=[r[key] for r in subset if r.get(key) is not None]
+                a[key+"_mean"]=statistics.mean(v) if v else None
+                a[key+"_sd"]=statistics.stdev(v) if len(v)>1 else None
+                if "accuracy" in key: a[key+"_mean_pct"]=100*a[key+"_mean"] if v else None
+            actual, logical = zip(*(
+                pair for run in subset
+                for pair in read_done(state, "latencies", group_name(label, method, run["repeat"]), "all")
+            ))
+            a.update(inference_stats(actual, logical))
+            aggregates.append(a)
+    csv_file(folder/"summary_mean.csv",aggregates);write_json(folder/"summary_mean.json",aggregates)
+    return runs
+
+
+def tokens(calls,key):
+    vals=[c.get("usage",{}).get(key) for c in calls]
+    return sum(vals) if all(isinstance(v,(int,float)) for v in vals) else None

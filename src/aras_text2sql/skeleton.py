@@ -1,4 +1,5 @@
-"""Pure few-shot skeletons. No database and no model calls.
+"""
+Pure few-shot skeletons. No database and no model calls.
 
 Retrieval and bootstrap both use these labels. SQL text is reduced to a clause
 skeleton and a difficulty band. A question is reduced to analytical roles, with
@@ -11,6 +12,11 @@ from functools import lru_cache
 
 import re
 from dataclasses import dataclass
+
+FEATURE_WEIGHTS = {
+    "agg_overlap": 1, "cte": 1, "group_by": 1, "having": 1,
+    "join_count": 2, "subquery": 1, "table_overlap": 1, "where": 1,
+}
 
 EASY = "easy"
 MEDIUM = "medium"
@@ -184,12 +190,6 @@ def hard_markers(question: str) -> tuple[str, ...]:
     return tuple(found)
 
 
-def style_hint(question: str) -> str:
-    """First hard marker, matching the historical single style hint."""
-    markers = hard_markers(question)
-    return markers[0] if markers else ""
-
-
 def draft_is_trusted(question: str, skeleton: SqlSkeleton | None) -> bool:
     """False when the draft SQL is missing a piece the question wording requires.
 
@@ -200,24 +200,6 @@ def draft_is_trusted(question: str, skeleton: SqlSkeleton | None) -> bool:
     if skeleton is None:
         return False
     return all(skeleton.covers(marker) for marker in hard_markers(question))
-
-
-def skeleton_shape_key(
-    sql: str, tables: list[str] | tuple[str, ...] | None = None
-) -> str | None:
-    """Dedupe key: band + tables + aggregate set. Ignores WHERE literals."""
-    skeleton = sql_skeleton(sql)
-    if skeleton is None:
-        return None
-    names = set(skeleton.tables)
-    if not names and tables:
-        names = {
-            str(name).split(".")[-1].strip().casefold()
-            for name in tables
-            if str(name).strip()
-        }
-    aggs = ",".join(sorted(skeleton.aggs)) if skeleton.aggs else "none"
-    return f"{skeleton.band}:{','.join(sorted(names))}:{aggs}"
 
 
 def mentioned_tables(question: str, catalog: dict | None = None) -> frozenset[str]:
@@ -246,10 +228,8 @@ def _has_plural(text: str, stem: str) -> bool:
     return False
 
 
-def _draft_feature_score(draft: SqlSkeleton, example: SqlSkeleton) -> int:
-    from aras_text2sql.config import load
-
-    weights = load()["similarity"]["feature_weights"]
+def draft_feature_score(draft: SqlSkeleton, example: SqlSkeleton) -> int:
+    weights = FEATURE_WEIGHTS
     score = 0
     if draft.join_count == example.join_count:
         score += int(weights["join_count"])
@@ -282,7 +262,7 @@ def _schema_tokens(catalog: dict | None) -> set[str]:
                 continue
             if not isinstance(column, dict):
                 continue
-            for key in ("english_name", "name", "persian_name", "source_name"):
+            for key in ("english_name", "name"):
                 tokens |= _name_tokens(str(column.get(key) or ""))
     return {token for token in tokens if token and token not in _ROLE_ATOMS}
 

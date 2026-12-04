@@ -1,8 +1,0 @@
-release: Spider 2.0-Lite
-evaluator: spider_2_lite_export
-evaluator_dir: data/spider_2/spider2-lite/evaluation_suite
-splits:
-  lite:
-    questions: data/spider_2/spider2-lite/spider2-lite.jsonl
-    tables: data/spider_2/spider2-lite/resource/databases
-    databases: data/spider_2/spider2-lite/resource/databases/spider2-localdb

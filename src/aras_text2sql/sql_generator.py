@@ -1,4 +1,5 @@
-"""Deterministic SQL synthesis from a database schema.
+"""
+Deterministic SQL synthesis from a database schema.
 
 Pure Python. Templates cover easy, medium, and hard shapes. When a
 SQLite connection or file is available, WHERE literals are sampled from the
@@ -16,7 +17,6 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 EASY = "easy"
@@ -137,28 +137,11 @@ def schema_summary(schema: Schema) -> str:
     return "\n".join(lines)
 
 
-def prepare_schema(
-    *,
-    conn: sqlite3.Connection | None = None,
-    sqlite_path: str | Path | None = None,
-    tables_entry: dict | None = None,
-) -> Schema:
-    """Load tables, keys, types, and (when SQLite is open) literal samples."""
-    opened: sqlite3.Connection | None = None
-    try:
-        if conn is None and sqlite_path:
-            opened = sqlite3.connect(Path(sqlite_path).resolve().as_uri() + "?mode=ro", uri=True)
-            conn = opened
-        if conn is not None:
-            schema = schema_from_connection(conn)
-            _sample_values(conn, schema)
-            return schema
-        if isinstance(tables_entry, dict):
-            return schema_from_tables_entry(tables_entry)
-        return Schema()
-    finally:
-        if opened is not None:
-            opened.close()
+def prepare_schema(conn: sqlite3.Connection) -> Schema:
+    """Read schema and sample literal values from an existing SQLite connection."""
+    schema = schema_from_connection(conn)
+    _sample_values(conn, schema)
+    return schema
 
 
 def schema_from_connection(conn: sqlite3.Connection) -> Schema:
@@ -205,92 +188,10 @@ def schema_from_connection(conn: sqlite3.Connection) -> Schema:
     return schema
 
 
-def schema_from_tables_entry(entry: dict) -> Schema:
-    """Spider ``tables.json`` record: original names, types, keys."""
-    names = list(entry.get("table_names_original") or entry.get("table_names") or [])
-    raw_cols = list(entry.get("column_names_original") or entry.get("column_names") or [])
-    raw_types = list(entry.get("column_types") or [])
-    schema = Schema()
-    for name in names:
-        schema.tables[str(name)] = Table(name=str(name))
-    pk_idx: set[int] = set()
-    for pk in entry.get("primary_keys") or []:
-        if isinstance(pk, (list, tuple)):
-            pk_idx.update(int(i) for i in pk)
-        else:
-            pk_idx.add(int(pk))
-    for index, pair in enumerate(raw_cols):
-        if not isinstance(pair, (list, tuple)) or len(pair) < 2:
-            continue
-        table_idx = int(pair[0])
-        if table_idx < 0 or table_idx >= len(names):
-            continue
-        raw_type = str(raw_types[index]) if index < len(raw_types) else "text"
-        schema.tables[str(names[table_idx])].columns.append(
-            Column(
-                name=str(pair[1]),
-                kind=classify_type(raw_type),
-                raw_type=raw_type,
-                primary_key=index in pk_idx,
-            )
-        )
-    for link in entry.get("foreign_keys") or []:
-        if not isinstance(link, (list, tuple)) or len(link) < 2:
-            continue
-        src, dst = int(link[0]), int(link[1])
-        if src >= len(raw_cols) or dst >= len(raw_cols):
-            continue
-        src_pair, dst_pair = raw_cols[src], raw_cols[dst]
-        if int(src_pair[0]) < 0 or int(dst_pair[0]) < 0:
-            continue
-        child = str(names[int(src_pair[0])])
-        parent = str(names[int(dst_pair[0])])
-        if child == parent or child not in schema.tables or parent not in schema.tables:
-            continue
-        schema.foreign_keys.append(
-            ForeignKey(
-                child=child,
-                child_col=str(src_pair[1]),
-                parent=parent,
-                parent_col=str(dst_pair[1]),
-            )
-        )
-    return schema
-
-
-def synthesize_sql(
-    *,
-    db_id: str,
-    conn: sqlite3.Connection | None = None,
-    sqlite_path: str | Path | None = None,
-    tables_entry: dict | None = None,
-    timeout_seconds: float = 2.0,
-    max_per_template: int = 6,
-) -> list[dict[str, Any]]:
-    """Return execution-filtered deterministic SQL items for one database."""
-    schema = prepare_schema(conn=conn, sqlite_path=sqlite_path, tables_entry=tables_entry)
-    candidates = generate_candidates(schema, max_per_template=max_per_template)
-    if conn is not None or sqlite_path:
-        candidates = validate_candidates(
-            candidates,
-            conn=conn,
-            sqlite_path=sqlite_path,
-            timeout_seconds=timeout_seconds,
-        )
-    return candidates_to_items(db_id, candidates)
-
-
-def validate_candidates(
-    candidates: list[Candidate],
-    *,
-    conn: sqlite3.Connection | None = None,
-    sqlite_path: str | Path | None = None,
-    timeout_seconds: float = 2.0,
-) -> list[Candidate]:
+def validate_candidates(candidates, *, conn, timeout_seconds=2.0):
     """Keep candidates that execute and return useful rows."""
-    return _execute_filter(
-        candidates, conn=conn, sqlite_path=sqlite_path, timeout_seconds=timeout_seconds,
-    )
+    return [cand for cand in candidates
+            if _query_returns_values(conn, cand.sql, timeout_seconds)]
 
 
 def candidates_to_items(db_id: str, candidates: list[Candidate]) -> list[dict[str, Any]]:
@@ -308,8 +209,7 @@ def candidates_to_items(db_id: str, candidates: list[Candidate]) -> list[dict[st
                 "skeleton": normalized_sql_skeleton(cand.sql),
                 "tables_used": list(cand.tables),
                 "template_question": cand.question,
-                "user_question": cand.question,
-                "ideal_sql": cand.sql,
+                "question": cand.question,
             }
         )
     return items
@@ -781,28 +681,6 @@ def _hard_bool_group(schema: Schema) -> list[Candidate]:
             )
         )
     return found
-
-
-def _execute_filter(
-    candidates: Sequence[Candidate],
-    *,
-    conn: sqlite3.Connection | None,
-    sqlite_path: str | Path | None,
-    timeout_seconds: float,
-) -> list[Candidate]:
-    opened: sqlite3.Connection | None = None
-    try:
-        if conn is None:
-            opened = sqlite3.connect(Path(sqlite_path).resolve().as_uri() + "?mode=ro", uri=True)
-            conn = opened
-        kept: list[Candidate] = []
-        for cand in candidates:
-            if _query_returns_values(conn, cand.sql, timeout_seconds):
-                kept.append(cand)
-        return kept
-    finally:
-        if opened is not None:
-            opened.close()
 
 
 def _query_returns_values(

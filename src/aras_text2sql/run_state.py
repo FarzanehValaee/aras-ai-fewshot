@@ -1,15 +1,21 @@
-"""Per-job SQLite checkpoints and a single writer lock for each run."""
+"""
+Per-job SQLite checkpoints and a single writer lock for each run.
+"""
 
 import json
 import os
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
+from time import perf_counter
 
 
 @contextmanager
 def run_lock(folder: Path):
     with (folder / ".writer.lock").open("a+b") as handle:
+        if handle.seek(0, os.SEEK_END) == 0:
+            handle.write(b"0")
+            handle.flush()
         handle.seek(0)
         try:
             if os.name == "nt":
@@ -28,6 +34,7 @@ def run_lock(folder: Path):
 class RunState:
     def __init__(self, folder, signature=None):
         self.path = folder / "state.sqlite3"
+        self._timers = {}
         with closing(sqlite3.connect(self.path, autocommit=True)) as db:
             db.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
@@ -43,6 +50,25 @@ class RunState:
             elif not stored and signature is not None:
                 db.execute("INSERT INTO metadata VALUES ('signature', ?)", (json.dumps(signature),))
 
+    @contextmanager
+    def track_time(self, name, *, started=None):
+        """Accumulate monotonic time only while this process is executing the scope."""
+        previous = self.active_seconds(name)
+        self._timers[name] = (previous, perf_counter() if started is None else started)
+        try:
+            yield
+        finally:
+            seconds = self.active_seconds(name)
+            del self._timers[name]
+            self.save("timing", name, "active", seconds)
+
+    def active_seconds(self, name):
+        if name in self._timers:
+            previous, start = self._timers[name]
+            return previous + (perf_counter() - start)
+        _, seconds = self.get("timing", name, "active")
+        return seconds or 0.0
+
     def get(self, stage, name, item):
         with closing(sqlite3.connect(self.path, autocommit=True)) as db:
             row = db.execute(
@@ -51,23 +77,31 @@ class RunState:
             ).fetchone()
         return (row[0], json.loads(row[1])) if row else (None, None)
 
-    def schedule(self, stage, items):
-        """Register pending work in one transaction without resetting completed records."""
-        with closing(sqlite3.connect(self.path)) as db, db:
-            db.executemany(
-                "INSERT OR IGNORE INTO jobs VALUES (?, ?, ?, 'pending', 'null')",
-                ((stage, name, item) for name, item in items),
-            )
 
     def save(self, stage, name, item, payload, *, status="done"):
-        with closing(sqlite3.connect(self.path, autocommit=True)) as db:
+        rows = [(stage, name, item, status, json.dumps(payload, ensure_ascii=False, default=str))]
+        # A hard stop can lose time after this commit, but cannot add downtime.
+        for timer in self._timers:
+            rows.append(("timing", timer, "active", "done", json.dumps(self.active_seconds(timer))))
+        with closing(sqlite3.connect(self.path)) as db:
             db.execute("PRAGMA synchronous = FULL")
-            db.execute(
-                "INSERT OR REPLACE INTO jobs VALUES (?, ?, ?, ?, ?)",
-                (stage, name, item, status, json.dumps(payload, ensure_ascii=False)),
-            )
+            with db:
+                db.executemany("INSERT OR REPLACE INTO jobs VALUES (?, ?, ?, ?, ?)", rows)
 
-    def counts(self):
-        with closing(sqlite3.connect(self.path, autocommit=True)) as db:
-            rows = db.execute("SELECT stage, status, COUNT(*) FROM jobs GROUP BY stage, status").fetchall()
-        return {f"{stage}:{status}": count for stage, status, count in rows}
+
+    def records(self, stage, name):
+        """Return all persisted jobs in a group, including their status."""
+        with closing(sqlite3.connect(self.path)) as db:
+            return [(item, status, json.loads(payload)) for item, status, payload in db.execute(
+                "SELECT item,status,payload FROM jobs WHERE stage=? AND name=? ORDER BY item",
+                (stage, name))]
+
+    def groups(self, stage):
+        with closing(sqlite3.connect(self.path)) as db:
+            return [name for (name,) in db.execute(
+                "SELECT DISTINCT name FROM jobs WHERE stage=? ORDER BY name", (stage,))]
+
+
+def read_done(state, stage, name, item):
+    status, payload = state.get(stage, name, item)
+    return payload if status == "done" else None
