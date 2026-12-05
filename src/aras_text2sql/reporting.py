@@ -8,7 +8,8 @@ import json
 import math
 import statistics
 
-from .artifacts import atomic_bytes, write_json, write_jsonl
+from .artifacts import atomic_bytes, read_json, write_json, write_jsonl
+from .methods import ADAPTIVE_METHOD
 from .run_state import read_done
 
 
@@ -21,7 +22,12 @@ def experiment_groups(settings):
     for label,model in settings["models"].items():
         for repeat in range(1,settings["repeats"]+1):
             for method in sorted(settings["methods"]):
-                names = ["none"] if method=="01_zero_shot" else settings["pools"]
+                if method == "01_zero_shot":
+                    names = ["none"]
+                elif method == ADAPTIVE_METHOD:
+                    names = settings["adaptive_pairs"]
+                else:
+                    names = settings["pools"]
                 for pool in names:
                     group = group_name(label,method,repeat) if pool=="none" else f"{label}/{pool}/{method}/repeat_{repeat:02d}"
                     yield label,model,method,pool,repeat,group
@@ -120,8 +126,10 @@ def summaries(state,folder,s):
         if not subset: continue
         a={"model_label":label,"model":model,"method":method,"pool":pool,"completed_runs":len(subset),
            "planned_runs":s["repeats"],"k":0 if method=="01_zero_shot" else s["k"]}
-        pool_spec = s["pools"].get(pool, {})
+        pool_spec = s["adaptive_pairs"][pool] if method == ADAPTIVE_METHOD else s["pools"].get(pool, {})
         a.update(pool_kind=pool_spec.get("kind"),pool_model=pool_spec.get("model"),pool_question_mode=pool_spec.get("question_mode"))
+        if method == ADAPTIVE_METHOD:
+            a["pool_members"] = pool_spec["members"]
         for key in ("local_execution_accuracy","test_suite_accuracy",
                     "test_suite_easy_accuracy","test_suite_medium_accuracy","test_suite_hard_accuracy","test_suite_extra_accuracy",
                     "executed_rate","avg_actual_k",
@@ -141,6 +149,15 @@ def summaries(state,folder,s):
         aggregates.append(a)
     csv_file(folder/"summary_mean.csv",aggregates);write_json(folder/"summary_mean.json",aggregates)
     return runs
+
+
+def export_combined_summaries(baseline, folder):
+    for kind in ("runs", "mean"):
+        filename = f"summary_{kind}.json"
+        rows = [{**row, "source_run": str(source)}
+                for source in (baseline, folder) for row in read_json(source/filename)]
+        write_json(folder/f"combined_summary_{kind}.json", rows)
+        csv_file(folder/f"combined_summary_{kind}.csv", rows)
 
 
 def tokens(calls,key):

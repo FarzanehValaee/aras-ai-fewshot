@@ -21,6 +21,7 @@ FEATURE_WEIGHTS = {
 EASY = "easy"
 MEDIUM = "medium"
 HARD = "hard"
+EXTRA = "extra"
 
 _TRANS = str.maketrans(
     {
@@ -98,6 +99,11 @@ class SqlSkeleton:
     order_by: bool = False
     cte: bool = False
     subquery: bool = False
+    # band4 features. Defaults keep SqlSkeleton.band and older callers unchanged.
+    subquery_depth: int = 0
+    set_op: bool = False
+    where_count: int = 0
+    limit: bool = False
 
     @property
     def band(self) -> str:
@@ -109,6 +115,69 @@ class SqlSkeleton:
             or self.having
             or len(self.tables) == 2
             or self.agg_count >= 2
+        ):
+            return MEDIUM
+        return EASY
+
+    @property
+    def band4(self) -> str:
+        """Four-class structural hardness of this skeleton. Does not read Gold SQL.
+
+        ``extra``: nested subqueries (depth >= 2, or a subquery together with
+        JOIN or GROUP BY); a set operation together with JOIN or GROUP BY;
+        three or more tables and at least two JOINs plus GROUP BY, HAVING, or
+        a subquery; or three or more complex clauses at once.
+        ``hard``: one or two complex components that do not reach ``extra``
+        (a single subquery, a set operation, JOIN with GROUP BY or HAVING, or
+        a multi-table JOIN).
+        ``medium``: one JOIN, GROUP BY, ORDER BY plus LIMIT, or more than one
+        WHERE condition, without those complex components.
+        ``easy``: a single-table SELECT, including COUNT and one WHERE.
+        """
+        nested = self.subquery_depth >= 2 or (
+            (self.subquery or self.subquery_depth >= 1)
+            and (self.join_count >= 1 or self.group_by)
+        )
+        set_combo = self.set_op and (self.join_count >= 1 or self.group_by)
+        wide = (
+            len(self.tables) >= 3
+            and self.join_count >= 2
+            and (self.group_by or self.having or self.subquery or self.subquery_depth >= 1)
+        )
+        clause_hits = sum(
+            (
+                self.join_count >= 1,
+                self.group_by,
+                self.having,
+                self.subquery or self.subquery_depth >= 1,
+                self.set_op,
+                self.where_count >= 2,
+                bool(self.order_by and self.limit),
+            )
+        )
+        if nested or set_combo or wide or clause_hits >= 3:
+            return EXTRA
+
+        components = 0
+        if self.subquery or self.subquery_depth >= 1:
+            components += 1
+        if self.set_op:
+            components += 1
+        if self.join_count >= 1 and (self.group_by or self.having):
+            components += 1
+        if self.join_count >= 2:
+            components += 1
+        elif self.having:
+            components += 1
+        if components >= 3:
+            return EXTRA
+        if components >= 1:
+            return HARD
+        if (
+            self.join_count == 1
+            or self.group_by
+            or (self.order_by and self.limit)
+            or self.where_count >= 2
         ):
             return MEDIUM
         return EASY
@@ -154,6 +223,10 @@ def sql_skeleton(sql: str) -> SqlSkeleton | None:
         order_by=bool(re.search(r"\bORDER\s+BY\b", prepared, re.I)),
         cte=bool(cte_names) or bool(re.search(r"\bWITH\b", prepared, re.I)),
         subquery=bool(re.search(r"\(\s*SELECT\b", without_cte, re.I)),
+        subquery_depth=_select_nesting_depth(prepared),
+        set_op=bool(re.search(r"\b(?:UNION|INTERSECT|EXCEPT)\b", prepared, re.I)),
+        where_count=_where_condition_count(prepared),
+        limit=bool(re.search(r"\bLIMIT\b", prepared, re.I)),
     )
 
 
@@ -297,6 +370,55 @@ def _is_schema_token(token: str, names: set[str]) -> bool:
         if token[: -len(suffix)] in names:
             return True
     return False
+
+
+_CLAUSE_END = re.compile(
+    r"\b(?:GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|UNION|INTERSECT|EXCEPT)\b",
+    re.I,
+)
+
+
+def _select_nesting_depth(sql: str) -> int:
+    """Paren depth of the deepest SELECT. The outer SELECT is depth 0."""
+    deepest = 0
+    depth = 0
+    i = 0
+    while i < len(sql):
+        if sql[i] == "(":
+            depth += 1
+        elif sql[i] == ")":
+            depth = max(0, depth - 1)
+        elif re.match(r"SELECT\b", sql[i:], re.I):
+            deepest = max(deepest, depth)
+            i += 6
+            continue
+        i += 1
+    return deepest
+
+
+def _where_condition_count(sql: str) -> int:
+    """Top-level predicates across WHERE clauses. AND/OR each add one."""
+    total = 0
+    for match in re.finditer(r"\bWHERE\b", sql, re.I):
+        i = match.end()
+        depth = 0
+        chars: list[str] = []
+        while i < len(sql):
+            ch = sql[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and _CLAUSE_END.match(sql, i):
+                break
+            chars.append(ch)
+            i += 1
+        body = "".join(chars)
+        if body.strip():
+            total += 1 + len(re.findall(r"\b(?:AND|OR)\b", body, re.I))
+    return total
 
 
 def _prepare_sql(sql: str) -> str:

@@ -13,20 +13,30 @@ planner or SQL-repair agent is required.
 | 03_jaccard | Question-token Jaccard | all selected variants | no |
 | 04_skeleton | Difficulty-aware structural ranking | all selected variants | yes |
 | 05_hybrid | SQL skeleton first, question Jaccard backfill | all selected variants | yes |
+| 06_adaptive | Route each question to zero-shot or choose a selector and pool | ICRL + deterministic pairs by generator model | yes |
+
+Each Method 6 group uses a fixed final model and an ICRL/deterministic pair
+from one generator model. An easy draft that covers the question's structural
+cues is returned as the zero-shot answer. Other easy and medium questions
+use method 4's skeleton retrieval and global structural backfill on ICRL. Hard questions use
+hybrid on deterministic, and extra-hard questions use Jaccard on ICRL.
+If the draft has no SQL skeleton, difficulty falls back to the question's
+hard markers. Predictions record the selected method and pool.
 
 The old `05_proposed` is now named `05_hybrid` because the retrieval algorithm
 can work with any pool. Its algorithm, and the other selectors, are retained.
 The previous results remain separate and valid for the earlier protocol.
 
-**Default design:** (1 + 4 × 3) × 2 models × 3 repeats = 78 runs (7,800
-predictions for 100 questions). Zero-shot runs only once per model/repeat,
+**Default design:** (1 + 4 × 5 + 2 pairs) × 2 models × 3 repeats = 138 runs (1,380
+predictions for the configured 10 questions). Zero-shot runs only once per model/repeat,
 not per pool. Draft-based methods reuse exactly the zero-shot SQL for the
 same final model, repeat, and question, across every selected pool. Drafts
 are NOT shared between final models or repeats. The generator model used to
 construct a pool does not generate its inference-time draft. If zero-shot
 is excluded, the draft is independently cached per final model/repeat/question.
-Each structural prediction still counts two logical model calls; the physical
-experiment only pays for the shared draft once.
+Draft-based predictions with a separate final request count two logical model
+calls. Method 6 counts one when the draft is the final answer. The experiment
+pays for the shared draft once.
 Each final SQL prompt uses the same full schema and instructions, with only
 the selected examples changing. Random selection seeds: 42, 123, 456.
 
@@ -175,8 +185,8 @@ python experiments\01_first_run.py
 ```
 
 The first command verifies all inputs without inference. The second is a
-26-run pilot (2 models, 13 configurations, 1 repeat). The third executes
-the 78-run 100-question experiment (provided the pilot completed;
+46-run pilot (2 models, 23 configurations, 1 repeat). The third executes
+the default 138-run, 10-question experiment (provided the pilot completed;
 if a previous run with other settings is unfinished, finish it or use
 `--new` explicitly). Keep settings unchanged to resume an interrupted run.
 
@@ -184,7 +194,7 @@ To compare only a subset of pools use e.g.:
 ```bat
 python experiments\01_first_run.py --pool original --pool deterministic_qwen
 ```
-To compare all six prepared pools in one session:
+To select all five evaluation pools in one session:
 
 ```bat
 python experiments\01_first_run.py --all-pools --check
@@ -192,16 +202,14 @@ python experiments\01_first_run.py --all-pools --limit 10 --repeats 1
 python experiments\01_first_run.py --all-pools
 ```
 
-This means 25 configurations per final model (1 zero-shot + 4 selectors ×
-6 pools), or 50 runs for the 10-question single-repeat pilot and 150 runs
-for the default 3 repeats. For the five pools without template-only, use:
+The evaluation selects the same five pools by default. To list them explicitly, use:
 
 ```bat
 python experiments\01_first_run.py --pool original --pool icrl_qwen --pool icrl_deepseek --pool deterministic_qwen --pool deterministic_deepseek
 ```
 
-That gives 126 runs with default repeats. The 100-question full six-pool
-matrix makes 15,000 final inference requests (pool preparation separate).
+Use `--adaptive-only` to run only method 6. With the default pool selection,
+it runs 12 groups (2 final models × 2 pool pairs × 3 repeats).
 
 Each pool-subset selection uses its own experiment name. A separate subset
 run performs its own zero-shot baseline. For a shared zero-shot across all

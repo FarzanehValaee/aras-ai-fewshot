@@ -5,6 +5,7 @@ SQLite commits each successful call and prediction. The newest incomplete sessio
 """
 
 import argparse
+import json
 import os
 import subprocess
 from datetime import datetime, timezone
@@ -14,12 +15,14 @@ from .artifacts import file_hash, fingerprint, atomic_bytes, write_json, new_run
 from .dataset import SpiderDataset
 from .evaluation import check_suite, local_score, official_score
 from .llm import RouterClient, DownstreamError
-from .methods import METHODS, DRAFT_METHODS, retrieve
+from .methods import ADAPTIVE_METHOD, METHODS, DRAFT_METHODS, retrieve
+from .pool_specs import adaptive_pool_pairs, validate_specs
 from .examples import items_to_examples
 from .prompts import sql_prompt, PROMPT_VERSION
 from .run_state import RunState, run_lock, read_done
 from .reporting import (group_name, calls_for, failed_calls, export_group,
-                        export_auxiliary_calls, summaries, stats, tokens, experiment_groups)
+                        export_auxiliary_calls, summaries, stats, tokens, experiment_groups,
+                        export_combined_summaries)
 from .sql_guard import extract_sql
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,7 +43,7 @@ def git_commit():
 def prepare(settings):
     s=dict(settings)
     if s.get("strategy_overrides"):
-        raise ValueError("Legacy strategy_overrides are no longer supported; use the five named methods.")
+        raise ValueError("Legacy strategy_overrides are no longer supported; use named methods.")
     s.pop("strategy_overrides", None)
     if s["k"]<1 or s["repeats"]<1 or len(s["random_seeds"])<s["repeats"]:
         raise ValueError("K and repeats must be positive, with one retrieval seed per repeat")
@@ -62,8 +65,15 @@ def prepare(settings):
     dbs=sorted({r["db_id"] for r in cases})
     for db in dbs: data.schema(db); data.database(db)
     from .pool_cli import validate_variant
-    from .pool_specs import validate_specs
     validate_specs(s.get("pools"), ROOT)
+    if ADAPTIVE_METHOD in s["methods"]:
+        pairs = adaptive_pool_pairs(s["pools"])
+        if s["methods"] == [ADAPTIVE_METHOD]:
+            if not pairs:
+                raise ValueError("06_adaptive requires an ICRL and an LLM-generated deterministic pool from the same generator")
+            members = {alias for pair in pairs.values() for alias in pair["members"].values()}
+            s["pools"] = {name: spec for name, spec in s["pools"].items() if name in members}
+        s["adaptive_pairs"] = pairs
     uses_pool = any(m != "01_zero_shot" for m in s["methods"])
     if uses_pool and not s["pools"]:
         raise ValueError("Few-shot methods require at least one prepared pool")
@@ -118,67 +128,91 @@ def get_call(state,router,s,group,key,model,prompt,*,question_generation=False):
     return result, False
 
 
-def infer_question(state, router, s, case, schema, catalog, pool, label, model, method, repeat, seed, group, pool_name):
+def infer_question(state, router, s, case, schema, catalog, pool, label, model, method, repeat, seed, group, pool_name,
+                   *, baseline_drafts=None):
     start = perf_counter()
     qid, question = case["question_id"], case["question"]
     base_prompt = sql_prompt(question, schema)
     draft = draft_call = None
     draft_group = None
+    draft_baseline = False
     reused = False
     if method in DRAFT_METHODS:
         if "01_zero_shot" in s["methods"]:
             draft_group, draft_key = group_name(label, "01_zero_shot", repeat), qid+":final"
         else:
             draft_group, draft_key = f"{label}/shared_draft/repeat_{repeat:02d}", qid+":draft"
-        draft_call, reused = get_call(state, router, s, draft_group, draft_key, model, base_prompt)
+        baseline_group = group_name(label, "01_zero_shot", repeat)
+        prior = (baseline_drafts or {}).get((baseline_group, qid+":final"))
+        if prior and all(prior.get(key) == value for key, value in {
+            "model": model, "prompt": base_prompt, "temperature": s["temperature"], "max_tokens": s["max_tokens"],
+        }.items()):
+            draft_call, draft_group, reused, draft_baseline = prior, baseline_group, True, True
+        else:
+            draft_call, reused = get_call(state, router, s, draft_group, draft_key, model, base_prompt)
         draft = extract_sql(draft_call["answer"])
-    pool_spec = s["pools"].get(pool_name, {})
+    pool_spec = s["adaptive_pairs"][pool_name] if method == ADAPTIVE_METHOD else s["pools"].get(pool_name, {})
     retrieval_start = perf_counter()
     picked, meta = retrieve(method, question, pool, k=s["k"], seed=seed, draft=draft,
                             catalog=catalog)
     retrieval_seconds = perf_counter()-retrieval_start
-    final_prompt = sql_prompt(question, schema, picked)
-    final, final_cached = get_call(state, router, s, group, qid+":final", model, final_prompt)
+    routed_method = meta.get("routed_method", method)
+    use_draft_as_final = method == ADAPTIVE_METHOD and routed_method == "01_zero_shot"
+    if method == ADAPTIVE_METHOD:
+        meta["routed_pool"] = "none" if use_draft_as_final else pool_spec["members"][meta["routed_pool_kind"]]
+    if use_draft_as_final:
+        final_prompt = base_prompt
+        final, final_cached = draft_call, reused
+    else:
+        final_prompt = sql_prompt(question, schema, picked)
+        final, final_cached = get_call(state, router, s, group, qid+":final", model, final_prompt)
     predicted = extract_sql(final["answer"])
     inference_seconds = perf_counter()-start
 
-    calls = [final, draft_call] if draft_call is not None else [final]
+    separate_draft = draft_call is not None and not use_draft_as_final
+    calls = [final, draft_call] if separate_draft else [final]
     draft_seconds = draft_call["duration_seconds"] if draft_call is not None else None
     final_seconds = final["duration_seconds"]
-    cached_seconds = (draft_seconds if reused else 0) + (final_seconds if final_cached else 0)
+    cached_seconds = (draft_seconds if separate_draft and reused else 0) + (final_seconds if final_cached else 0)
     return {
         **case, "model":model, "model_label":label, "method":method, "repeat":repeat, "pool":pool_name,
         "pool_kind":pool_spec.get("kind"), "pool_model":pool_spec.get("model"),
         "pool_question_mode":pool_spec.get("question_mode"),
-        "retrieval_seed":seed if method=="02_random" else None,
-        "requested_k":0 if method=="01_zero_shot" else s["k"], "actual_k":len(picked),
+        "retrieval_seed":seed if routed_method=="02_random" else None,
+        "requested_k":meta["requested_k"], "actual_k":len(picked),
         "draft_sql":draft, "draft_prompt":base_prompt if draft_call else None,
         "draft_raw_answer":draft_call["answer"] if draft_call else None,
         "draft_reused":reused, "draft_source_group":draft_group, "final_reused":final_cached, "predicted_sql":predicted, "raw_answer":final["answer"],
+        **({"draft_from_baseline": draft_baseline, "pool_members": pool_spec["members"]} if method==ADAPTIVE_METHOD else {}),
         "final_prompt":final_prompt, "fewshots":[{"id":e.id, "db_id":e.db_id,
             "question":e.question, "sql":e.sql} for e in picked],
         "retrieval":meta, "retrieval_seconds":retrieval_seconds,
         "draft_sql_generation_seconds":draft_seconds, "final_sql_generation_seconds":final_seconds,
         "llm_seconds":sum(c["duration_seconds"] for c in calls),
-        "logical_llm_calls":len(calls), "actual_api_calls":int(not final_cached)+int(draft_call is not None and not reused),
+        "logical_llm_calls":len(calls), "actual_api_calls":int(not final_cached)+int(separate_draft and not reused),
         "input_tokens":tokens(calls,"prompt_tokens"), "output_tokens":tokens(calls,"completion_tokens"),
         "inference_seconds":inference_seconds, "logical_latency_seconds":inference_seconds+cached_seconds,
     }
 
 def run_group(state,folder,s,data,cases,schemas,examples,suite,router,
-              label,model,method,repeat,seed,group,began,pool_name):
+              label,model,method,repeat,seed,group,began,pool_name,*,baseline_drafts=None):
     with state.track_time(group):
         print("Running:",group,flush=True)
         dest=folder/"runs"/group
+        pool_spec = s["adaptive_pairs"][pool_name] if method == ADAPTIVE_METHOD else s["pools"].get(pool_name, {})
         for i,case in enumerate(cases,1):
             qid, db = case["question_id"], case["db_id"]
             if read_done(state,"prediction",group,qid) is not None: continue
             inference = read_done(state,"inference",group,qid)
             if inference is None:
                 schema, catalog = schemas[db]
-                pool = [] if pool_name=="none" else (examples[pool_name] if s["pools"][pool_name]["kind"]=="original" else examples[pool_name][db])
+                if method == ADAPTIVE_METHOD:
+                    pool = {kind: examples[alias][db] for kind, alias in pool_spec["members"].items()}
+                else:
+                    pool = [] if pool_name=="none" else (examples[pool_name] if pool_spec["kind"]=="original" else examples[pool_name][db])
                 inference = infer_question(state,router,s,case,schema,catalog,pool,
-                                           label,model,method,repeat,seed,group,pool_name)
+                                           label,model,method,repeat,seed,group,pool_name,
+                                           baseline_drafts=baseline_drafts)
                 state.save("inference",group,qid,inference)
             score_start = perf_counter()
             score = local_score(data.database(db),case["gold_sql"],inference["predicted_sql"],
@@ -190,9 +224,10 @@ def run_group(state,folder,s,data,cases,schemas,examples,suite,router,
         rows=export_group(state,folder,cases,group)
         if len(rows)!=len(cases): raise RuntimeError("Prediction count mismatch")
         metrics={**stats(rows),"model_label":label,"model":model,"method":method,"repeat":repeat,"pool":pool_name,
-                 "seed":seed if method=="02_random" else None,"started_at":began["started_at"]}
-        pool_spec = s["pools"].get(pool_name, {})
+                 "seed":seed if method in {"02_random", ADAPTIVE_METHOD} else None,"started_at":began["started_at"]}
         metrics.update(pool_kind=pool_spec.get("kind"),pool_model=pool_spec.get("model"),pool_question_mode=pool_spec.get("question_mode"))
+        if method == ADAPTIVE_METHOD:
+            metrics["pool_members"] = pool_spec["members"]
         if suite:
             metrics.update(official_score(dest/"official",rows,suite,s["evaluator_timeout"]))
         metrics["actual_api_calls"]=sum(c["state"]=="done" for c in calls_for(state,group))
@@ -217,17 +252,47 @@ def session_timing(state, manifest, end):
         "active_seconds": state.active_seconds("session"),
     }
 
-def session(settings, *, experiment_name, force_new=False, check_only=False, router=None):
+def session(settings, *, experiment_name, force_new=False, check_only=False, router=None, baseline=None):
     invocation_start, invocation_at = perf_counter(), now()
     s,data,cases,dbs,bundles,suite=prepare(settings)
     planned=sum(1 for _ in experiment_groups(s))
     print(f"{experiment_name}: {len(cases)} questions, {len(dbs)} DBs, {planned} runs",flush=True)
     print("Models:",s["models"],"| Pools:",list(bundles),"| Evaluator:",s["evaluator"],flush=True)
+    if ADAPTIVE_METHOD in s["methods"]:
+        print("Adaptive pairs:", list(s["adaptive_pairs"]) or "none; skipping 06_adaptive", flush=True)
+    if baseline:
+        old_signature = read_json(baseline/"manifest.json")["signature"]
+        sig = signature(s,data,cases,dbs,bundles,suite)
+        keys = ("cases_sha256", "prompt_version", "router_base_url_sha256")
+        if any(sig[key] != old_signature[key] for key in keys):
+            raise ValueError("Baseline questions, prompt or router changed")
+        if ({key: value for key, value in sig["inputs"].items() if key != "pools"} !=
+                {key: value for key, value in old_signature["inputs"].items() if key != "pools"}):
+            raise ValueError("Baseline dataset or evaluator inputs changed")
+        for hashes, prior_hashes in ((sig["pool_sha256"], old_signature["pool_sha256"]),
+                                    (sig["inputs"]["pools"], old_signature["inputs"]["pools"])):
+            if any(hashes[name] != prior_hashes[name] for name in hashes.keys() & prior_hashes.keys()):
+                raise ValueError("A pool shared with the baseline changed")
+        sig["baseline"] = str(baseline)
+        baseline_drafts = {}
+        for label in s["models"]:
+            for repeat in range(1, s["repeats"]+1):
+                group = group_name(label, "01_zero_shot", repeat)
+                path = baseline/"runs"/group/"api_calls.jsonl"
+                if path.is_file():
+                    with path.open(encoding="utf-8-sig") as calls:
+                        for line in calls:
+                            row = json.loads(line)
+                            if row["state"] == "done":
+                                baseline_drafts[group, row["key"]] = row
+    else:
+        baseline_drafts = None
     if check_only: return None
     parent=ROOT/"results"/experiment_name
     parent.mkdir(parents=True,exist_ok=True)
     with run_lock(parent):
-        sig=signature(s,data,cases,dbs,bundles,suite)
+        if not baseline:
+            sig=signature(s,data,cases,dbs,bundles,suite)
         folders=sorted([p for p in parent.iterdir() if p.is_dir() and (p/"manifest.json").exists()])
         latest=folders[-1] if folders else None
         manifest=read_json(latest/"manifest.json") if latest else {}
@@ -274,7 +339,8 @@ def session(settings, *, experiment_name, force_new=False, check_only=False, rou
                         began={"started_at":now()}
                         state.save("run_info",group,"start",began)
                     metrics=run_group(state,folder,s,data,cases,schemas,examples,suite,router,
-                                      label,model,method,repeat,seed,group,began,pool_name)
+                                      label,model,method,repeat,seed,group,began,pool_name,
+                                      baseline_drafts=baseline_drafts)
                     summaries(state,folder,s)
                     print(f"  EX: {metrics['local_execution_accuracy']:.2%}",flush=True)
                     if suite:
@@ -282,6 +348,8 @@ def session(settings, *, experiment_name, force_new=False, check_only=False, rou
                 runs=summaries(state,folder,s)
                 export_auxiliary_calls(state,folder)
                 if len(runs)!=planned: raise RuntimeError("Incomplete experiment")
+                if baseline:
+                    export_combined_summaries(baseline, folder)
             finished_at = now()
             manifest.update(completed=True,finished_at=finished_at,completed_runs=len(runs),
                             **session_timing(state, manifest, finished_at))
@@ -307,13 +375,38 @@ def launch(settings, experiment_name, *, default_pools=None):
     parser.add_argument("--check",action="store_true",help="Check inputs only, no API calls")
     parser.add_argument("--pilot",action="store_true",help="100 questions, first model, one repeat, local evaluator")
     parser.add_argument("--new",action="store_true",help="Explicitly create new session even if latest is incomplete")
-    from .pool_specs import add_pool_options, select_pools, validate_specs
+    from .pool_specs import add_pool_options, select_pools
     defaults = list(settings["pools"]) if default_pools is None else default_pools
     validate_specs(settings["pools"], ROOT)
     add_pool_options(parser, settings["pools"], defaults)
     parser.add_argument("--limit", type=int, help="Override sample size")
     parser.add_argument("--repeats", type=int, help="Override repeats")
+    adaptive = parser.add_mutually_exclusive_group()
+    adaptive.add_argument("--adaptive-only", action="store_true", help="Run only 06_adaptive")
+    adaptive.add_argument("--include-adaptive", action="store_true", help="Run 06_adaptive alongside the configured methods")
+    adaptive.add_argument("--extend-run", type=Path, help="Run 06_adaptive with a completed run's settings and export combined summaries")
     args=parser.parse_args()
+    if args.extend_run:
+        if args.pilot or args.limit is not None or args.repeats is not None:
+            parser.error("--extend-run inherits the baseline questions, models and repeats")
+        baseline = args.extend_run.resolve()
+        manifest_path = baseline/"manifest.json"
+        if not manifest_path.is_file():
+            parser.error("--extend-run must point to a run folder containing manifest.json")
+        manifest = read_json(manifest_path)
+        if not manifest.get("completed"):
+            parser.error("--extend-run requires a completed baseline")
+        s = dict(manifest["signature"]["settings"])
+        if ADAPTIVE_METHOD in s["methods"]:
+            parser.error("--extend-run requires a baseline without 06_adaptive")
+        s["methods"] = [ADAPTIVE_METHOD]
+        name = f"{experiment_name}__adaptive__{baseline.name}"
+        if args.pool or args.all_pools:
+            available = {**settings["pools"], **s["pools"]}
+            s["pools"] = select_pools(available, defaults, args)
+            name += "__all_pools" if args.all_pools else "__" + "-".join(args.pool)
+        return session(s, experiment_name=name,
+                       force_new=args.new, check_only=args.check, baseline=baseline)
     s=dict(settings)
     s["pools"] = select_pools(settings["pools"], defaults, args)
     if args.all_pools:
@@ -325,4 +418,7 @@ def launch(settings, experiment_name, *, default_pools=None):
         experiment_name+="_pilot"
     if args.limit is not None: s["limit"]=args.limit
     if args.repeats is not None: s["repeats"]=args.repeats
+    if args.adaptive_only or args.include_adaptive:
+        s["methods"] = [ADAPTIVE_METHOD] if args.adaptive_only else list(dict.fromkeys([*s["methods"], ADAPTIVE_METHOD]))
+        experiment_name += "__adaptive" if args.adaptive_only else "__with_adaptive"
     return session(s,experiment_name=experiment_name,force_new=args.new,check_only=args.check)

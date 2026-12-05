@@ -1,5 +1,5 @@
 """
-Same instruction and full schema for all five methods.
+Same instruction and full schema for all methods.
 """
 
 from .sql_guard import SQL_GENERATION_RULES

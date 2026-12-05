@@ -7,6 +7,24 @@ import re
 POOL_KINDS = ("original", "icrl", "deterministic")
 
 
+def adaptive_pool_pairs(specs):
+    """Pair ICRL and LLM-generated deterministic pools by generator model."""
+    pairs = {}
+    for icrl_name, icrl in specs.items():
+        if icrl["kind"] != "icrl":
+            continue
+        for det_name, det in specs.items():
+            if (det["kind"] == "deterministic" and det["question_mode"] != "template"
+                    and det["model"] == icrl["model"]):
+                pairs[f"{icrl_name}+{det_name}"] = {
+                    "kind": "adaptive_pair",
+                    "model": icrl["model"],
+                    "question_mode": det["question_mode"],
+                    "members": {"icrl": icrl_name, "deterministic": det_name},
+                }
+    return pairs
+
+
 def validate_specs(specs, root):
     if not isinstance(specs, dict):
         raise ValueError("pools must be a dictionary of named pool specifications")
@@ -36,7 +54,7 @@ def add_pool_options(parser, specs, defaults):
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--pool", choices=list(specs), action="append",
                            help="Select one or more named pools (default: "+", ".join(defaults)+")")
-    selection.add_argument("--all-pools", action="store_true", help="Select all configured pools, including template")
+    selection.add_argument("--all-pools", action="store_true", help="Select all configured pools")
 
 
 def select_pools(specs, defaults, args):

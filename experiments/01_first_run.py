@@ -1,4 +1,4 @@
-"""Phase 1: one zero-shot baseline + 4 retrievers × selected frozen pools."""
+"""One zero-shot baseline and five pool-based methods."""
 from pathlib import Path
 import os
 import sys
@@ -10,20 +10,24 @@ from dotenv import load_dotenv
 load_dotenv(ROOT/".env")
 from aras_text2sql.runner import launch
 
-from pool_catalog import pool_catalog, DEFAULT_POOLS
+from pool_catalog import pool_catalog
+
+EVALUATION_POOLS = (
+    "original", "icrl_qwen", "icrl_deepseek", "deterministic_qwen", "deterministic_deepseek",
+)
 
 SPLIT = "dev"
 SETTINGS = {
     "data_dir": "data/spider_1/spider_data",
     "split": SPLIT,
-    "limit": 100,  # None = entire split
+    "limit": 10,  # None = entire split
     "sample_seed": 42,
     "models": {
         "qwen": "rayen-qwen3.6-27b",
         "deepseek": "sharif-rayen-deepseek-v4-flash",
     },
-    "methods": ["01_zero_shot", "02_random", "03_jaccard", "04_skeleton", "05_hybrid"],
-    "pools": pool_catalog(SPLIT),
+    "methods": ["01_zero_shot", "02_random", "03_jaccard", "04_skeleton", "05_hybrid", "06_adaptive"],
+    "pools": {name: spec for name, spec in pool_catalog(SPLIT).items() if name in EVALUATION_POOLS},
     "k": 5,
     "temperature": 0.0,
     "max_tokens": 4096,
@@ -40,4 +44,4 @@ SETTINGS = {
 }
 
 if __name__ == "__main__":
-    launch(SETTINGS, Path(__file__).stem, default_pools=DEFAULT_POOLS)
+    launch(SETTINGS, Path(__file__).stem, default_pools=EVALUATION_POOLS)
