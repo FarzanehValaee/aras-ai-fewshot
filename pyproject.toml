@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aras-text2sql"
 version = "0.0.0"
-description = "Reproducible five-method Spider research experiments"
+description = "Reproducible pool generation and retrieval matrix experiments"
 requires-python = ">=3.12"
 dependencies = ["httpx>=0.28,<1", "python-dotenv>=1,<2", "sqlparse>=0.5,<1"]
 

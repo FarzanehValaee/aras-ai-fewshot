@@ -2,16 +2,16 @@
 The five method entry points. All share the same final SQL prompt.
 """
 
-from .retrieval import random_fewshot, jaccard_fewshot, skeleton_fewshot, proposed_fewshot
+from .retrieval import random_fewshot, jaccard_fewshot, skeleton_fewshot, hybrid_fewshot
 
 METHODS = {
     "01_zero_shot": "zero_shot",
     "02_random": "random",
     "03_jaccard": "jaccard",
     "04_skeleton": "skeleton",
-    "05_proposed": "proposed",
+    "05_hybrid": "hybrid",
 }
-DRAFT_METHODS = {"04_skeleton", "05_proposed"}
+DRAFT_METHODS = {"04_skeleton", "05_hybrid"}
 
 
 def zero_shot():
@@ -28,8 +28,8 @@ def retrieve(method, question, pool, *, k, seed, draft, catalog):
         picked, meta = jaccard_fewshot(question, pool, k)
     elif method == "04_skeleton":
         picked, meta = skeleton_fewshot(question, pool, k, draft, catalog)
-    elif method == "05_proposed":
-        picked, meta = proposed_fewshot(question, pool, k, draft)
+    elif method == "05_hybrid":
+        picked, meta = hybrid_fewshot(question, pool, k, draft)
     else:
         raise ValueError(f"Unknown method: {method}")
     return picked, {**meta, "strategy": METHODS[method], "requested_k": k,

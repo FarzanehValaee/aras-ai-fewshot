@@ -141,7 +141,7 @@ def hybrid_score(draft_norm, draft, example):
     return token_score if token_score >= 0.55 else 0.0
 
 
-def proposed_fewshot(question, pool, k, draft_sql):
+def hybrid_fewshot(question, pool, k, draft_sql):
     """Original skeleton-first ranking, then lexical backfill, unique SQLs."""
     usable = usable_examples(pool)
     draft = sql_skeleton(draft_sql or "")

@@ -34,6 +34,8 @@ def _normalize_sql_text(query: str) -> str:
     fenced = re.fullmatch(r"```(?:sql|sqlite)?[ \t]*\r?\n?(.*?)\s*```", text, re.I | re.S)
     if fenced:
         text = fenced.group(1).strip()
+    elif re.match(r"^```(?:sql|sqlite)?[ \t]*\r?\n", text, re.I):
+        text = re.sub(r"^```(?:sql|sqlite)?[ \t]*\r?\n", "", text, count=1, flags=re.I).strip()
     if text.startswith("{"):
         try:
             data = json.loads(text)

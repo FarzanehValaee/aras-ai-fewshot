@@ -16,6 +16,17 @@ def group_name(label,method,repeat):
     return f"{label}/{method}/repeat_{repeat:02d}"
 
 
+def experiment_groups(settings):
+    """Zero-shot once per model/repeat, then every retrieval × selected pool."""
+    for label,model in settings["models"].items():
+        for repeat in range(1,settings["repeats"]+1):
+            for method in sorted(settings["methods"]):
+                names = ["none"] if method=="01_zero_shot" else settings["pools"]
+                for pool in names:
+                    group = group_name(label,method,repeat) if pool=="none" else f"{label}/{pool}/{method}/repeat_{repeat:02d}"
+                    yield label,model,method,pool,repeat,group
+
+
 def csv_file(path, rows):
     if not rows: return
     fields=list(dict.fromkeys(k for row in rows for k in row))
@@ -98,33 +109,36 @@ def export_auxiliary_calls(state, folder):
 
 def summaries(state,folder,s):
     runs=[]
-    for label,model in s["models"].items():
-        for method in s["methods"]:
-            for repeat in range(1,s["repeats"]+1):
-                group=group_name(label,method,repeat)
-                m=read_done(state,"metrics",group,"all")
-                if m is not None: runs.append(m)
+    groups = list(experiment_groups(s))
+    for label,model,method,pool,repeat,group in groups:
+        m=read_done(state,"metrics",group,"all")
+        if m is not None: runs.append(m)
     csv_file(folder/"summary_runs.csv",runs); write_json(folder/"summary_runs.json",runs)
     aggregates=[]
-    for label in s["models"]:
-        for method in s["methods"]:
-            subset=[r for r in runs if r["model_label"]==label and r["method"]==method]
-            if not subset: continue
-            a={"model_label":label,"model":s["models"][label],"method":method,"completed_runs":len(subset),
-               "planned_runs":s["repeats"],"k":0 if method=="01_zero_shot" else s["k"]}
-            for key in ("local_execution_accuracy","test_suite_accuracy","executed_rate","avg_actual_k",
-                        "mean_latency_seconds","mean_input_tokens","mean_output_tokens","mean_llm_calls",
-                        "actual_api_calls","elapsed_seconds","active_seconds"):
-                v=[r[key] for r in subset if r.get(key) is not None]
-                a[key+"_mean"]=statistics.mean(v) if v else None
-                a[key+"_sd"]=statistics.stdev(v) if len(v)>1 else None
-                if "accuracy" in key: a[key+"_mean_pct"]=100*a[key+"_mean"] if v else None
-            actual, logical = zip(*(
-                pair for run in subset
-                for pair in read_done(state, "latencies", group_name(label, method, run["repeat"]), "all")
-            ))
-            a.update(inference_stats(actual, logical))
-            aggregates.append(a)
+    for label,model,method,pool in dict.fromkeys(g[:4] for g in groups):
+        subset=[r for r in runs if r["model_label"]==label and r["method"]==method and r["pool"]==pool]
+        if not subset: continue
+        a={"model_label":label,"model":model,"method":method,"pool":pool,"completed_runs":len(subset),
+           "planned_runs":s["repeats"],"k":0 if method=="01_zero_shot" else s["k"]}
+        pool_spec = s["pools"].get(pool, {})
+        a.update(pool_kind=pool_spec.get("kind"),pool_model=pool_spec.get("model"),pool_question_mode=pool_spec.get("question_mode"))
+        for key in ("local_execution_accuracy","test_suite_accuracy",
+                    "test_suite_easy_accuracy","test_suite_medium_accuracy","test_suite_hard_accuracy","test_suite_extra_accuracy",
+                    "executed_rate","avg_actual_k",
+                    "mean_latency_seconds","mean_input_tokens","mean_output_tokens","mean_llm_calls",
+                    "actual_api_calls","elapsed_seconds","active_seconds"):
+            v=[r[key] for r in subset if r.get(key) is not None]
+            a[key+"_mean"]=statistics.mean(v) if v else None
+            a[key+"_sd"]=statistics.stdev(v) if len(v)>1 else None
+            if "accuracy" in key: a[key+"_mean_pct"]=100*a[key+"_mean"] if v else None
+        for band in ("easy","medium","hard","extra"):
+            a[f"test_suite_{band}_questions"] = subset[0].get(f"test_suite_{band}_questions")
+        actual, logical = zip(*(
+            pair for run in subset
+            for pair in read_done(state, "latencies", next(g[5] for g in groups if g[:5]==(label,model,method,pool,run["repeat"])), "all")
+        ))
+        a.update(inference_stats(actual, logical))
+        aggregates.append(a)
     csv_file(folder/"summary_mean.csv",aggregates);write_json(folder/"summary_mean.json",aggregates)
     return runs
 

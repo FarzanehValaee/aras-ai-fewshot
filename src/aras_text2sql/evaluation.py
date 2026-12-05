@@ -111,5 +111,12 @@ def official_score(folder, rows, suite, timeout):
     value=float(scores[1].split()[-1])
     if not 0<=value<=1:
         raise RuntimeError("Unexpected official evaluator score scale")
-    return {"test_suite_accuracy":value,"test_suite_seconds":perf_counter()-start,
-            "test_suite_scored_questions":len(rows)}
+    result = {"test_suite_accuracy":value,"test_suite_seconds":perf_counter()-start,
+              "test_suite_scored_questions":len(rows)}
+    count_values = [int(x) for x in counts[1].split()]
+    score_values = [float(x) for x in scores[1].split()]
+    if len(count_values)==len(score_values)==5:
+        for band, n, acc in zip(("easy","medium","hard","extra"), count_values, score_values):
+            result[f"test_suite_{band}_questions"] = n
+            result[f"test_suite_{band}_accuracy"] = acc if n else None
+    return result

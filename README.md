@@ -1,176 +1,256 @@
-# ARAS Few-shot Text-to-SQL v0.6.0
+# ARAS Few-shot Text-to-SQL
 
-A sequential, reproducible research pipeline for Spider 1. Five methods share
-the same final SQL prompt and full schema. The difficulty-aware Skeleton rules,
-hybrid scores, 14 SQL template families and question generation prompts are
-preserved from the preceding version.
+A sequential, checkpointed research pipeline for Spider 1. Pool construction
+and experiment execution are independent. No Django, ORM, Celery, training,
+planner or SQL-repair agent is required.
 
-## Install (Windows Command Prompt)
+## Research design
 
-Run from the project root, using Python 3.12 or later. If the existing virtual
-environment is already active, skip activation. Do not overwrite an existing .env.
+| Method | Selection | Pools | Draft SQL |
+|---|---|---|---|
+| 01_zero_shot | No example | none | final SQL is the shared draft |
+| 02_random | Seeded random | all selected variants | no |
+| 03_jaccard | Question-token Jaccard | all selected variants | no |
+| 04_skeleton | Difficulty-aware structural ranking | all selected variants | yes |
+| 05_hybrid | SQL skeleton first, question Jaccard backfill | all selected variants | yes |
 
-    .venv\Scripts\activate.bat
-    python -m pip install -e ".[evaluation]"
-    python -m unittest discover -s tests -v
+The old `05_proposed` is now named `05_hybrid` because the retrieval algorithm
+can work with any pool. Its algorithm, and the other selectors, are retained.
+The previous results remain separate and valid for the earlier protocol.
 
-For a new environment: py -3.12 -m venv .venv
+**Default design:** (1 + 4 × 3) × 2 models × 3 repeats = 78 runs (7,800
+predictions for 100 questions). Zero-shot runs only once per model/repeat,
+not per pool. Draft-based methods reuse exactly the zero-shot SQL for the
+same final model, repeat, and question, across every selected pool. Drafts
+are NOT shared between final models or repeats. The generator model used to
+construct a pool does not generate its inference-time draft. If zero-shot
+is excluded, the draft is independently cached per final model/repeat/question.
+Each structural prediction still counts two logical model calls; the physical
+experiment only pays for the shared draft once.
+Each final SQL prompt uses the same full schema and instructions, with only
+the selected examples changing. Random selection seeds: 42, 123, 456.
 
-Copy .env.example to .env if needed; configure ROUTER_BASE_URL and ROUTER_API_KEY.
-The two final model identifiers and the fixed question-generation model are in
-experiments/01_first_run.py. Timeouts default to 120s and 5s if not set.
+All methods see the same sampled evaluation questions (seed 42).
+Original is cross-domain; ICRL and deterministic are in-domain (target
+schema/database only). Generation never receives evaluation question text or
+gold SQL. The split annotations are read solely to enumerate target DB IDs
+during pool preparation. Pool sizes differ; report pool sizes and generation
+cost. Generator model and final model are separate experimental factors. Equal-size subsampling, matched domain conditions and generation-budget
+controls can be separate ablations; do not interpret this as isolating
+generation alone when the domain/size also differ.
 
-## Data
+## Install
 
-Spider 1: extract [spider_data.zip](https://drive.google.com/file/d/1403EGqzIDoHMdQF4c9Bkyl7dZLZ5Wt6J/view).
-[Spider project](https://yale-lily.github.io/spider#getting-started).
+Python >= 3.12. Keep your current `.venv`, `.env`, `data`, `results` and
+any previous pool artifacts; do not overwrite historical experiments.
 
-    data/spider_1/spider_data/
-        train_spider.json
-        dev.json
-        test.json
-        tables.json
-        test_tables.json
-        database/<db_id>/<db_id>.sqlite
-        test_database/<db_id>/<db_id>.sqlite
+Windows CMD:
 
-For evaluator="both", install the [official Test Suite evaluator](https://github.com/taoyds/test-suite-sql-eval)
-and [distilled databases](https://drive.google.com/file/d/1mkCx2GOFIqNesD4y8TDAO1yX1QZORP5w/view).
+```bat
+.venv\Scripts\activate
+python -m pip install -e ".[evaluation]"
+python -m pip check
+python -m unittest discover -s tests -v
+```
 
-    data/evaluators/spider_test_suite/
-        evaluation.py
-        exec_eval.py
-        database/<db_id>/<db_id>.sqlite
-        database/<db_id>/... additional .sqlite files
+Linux:
 
-If NLTK requests tokenizer datasets, install them with
-python -m nltk.downloader punkt punkt_tab.
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[evaluation]"
+python -m unittest discover -s tests -v
+```
 
-This release runs Spider 1 only. Keep downloaded BIRD and Spider 2 data for future adapters.
+Set the API endpoint and key in local `.env` (see `.env.example`).
+For official evaluation, install NLTK `punkt_tab` if needed
+(`python -m nltk.downloader punkt_tab` on a trusted direct connection;
+alternatively install the official NLTK data archive manually).
+Keep credentials out of Git.
 
-## Experiments
+Expected dataset:
+```
+data/spider_1/spider_data/
+  train_spider.json
+  dev.json
+  tables.json
+  database/<db_id>/<db_id>.sqlite
+data/evaluators/spider_test_suite/
+  evaluation.py
+  exec_eval.py
+  database/<db_id>/*.sqlite
+```
 
-Edit SETTINGS in experiments/01_first_run.py. Default: all Spider Dev,
-two LLMs, five methods, K=5, three repetitions. Set limit to 100 for a full
-30-run 100-question comparison. sample_seed fixes the evaluation questions
-across all model/method/repeat combinations. random_seeds controls random
-demonstrations.
+## 00 — Prepare pools once
 
-    python experiments\01_first_run.py --check
-    python experiments\01_first_run.py
+Edit `experiments/00_prepare_pools.py` for generation settings and
+`experiments/pool_catalog.py` for pool definitions, filenames, and generator
+models (shared by 00 and 01). Default: all databases in Spider Dev,
+independent of the pilot's sample size. Six named pools are supported:
 
-For a smaller smoke test, --pilot uses 100 questions, first model, one repeat,
-local evaluation and a separate output directory.
+| Pool alias | Generator model | Question generation | Default |
+|---|---|---|---|
+| original | none | human-annotated Spider Train | yes |
+| icrl_qwen | Qwen | ICRL-inspired | yes |
+| icrl_deepseek | DeepSeek | ICRL-inspired | optional |
+| deterministic_qwen | Qwen | deterministic SQL + LLM rephrase | yes |
+| deterministic_deepseek | DeepSeek | deterministic SQL + LLM rephrase | optional |
+| deterministic_template | none | deterministic SQL + template question | optional |
 
-    python experiments\01_first_run.py --pilot --check
-    python experiments\01_first_run.py --pilot
+All LLM-generated pools use T=0 by default. A pool generated by Qwen can be
+used by DeepSeek and vice versa. The default three-pool comparison controls
+the generation model; the complete matrix separately tests generator-model
+effects and a no-LLM generation control.
+Original pool copies the original annotated question and SQL into a uniform
+format and excludes all databases in the target split. For Dev, this normally
+retains all 7,000 train_spider.json examples.
 
---check validates inputs without API calls. For a new experiment copy the
-experiment script to e.g. experiments/02_k_sensitivity.py and change its settings.
-The script name determines its results directory. run.py is an optional shortcut
-to the first experiment.
+```bat
+python experiments\00_prepare_pools.py --check
+python experiments\00_prepare_pools.py
+```
 
-## Methods and pools
+Or build each separately:
+```bat
+python experiments\00_prepare_pools.py --pool original
+python experiments\00_prepare_pools.py --pool deterministic_qwen
+python experiments\00_prepare_pools.py --pool icrl_deepseek --pool deterministic_deepseek
+python experiments\00_prepare_pools.py --pool deterministic_template
+```
 
-| Method | Retrieval | Pool |
-| --- | --- | --- |
-| 01_zero_shot | None | None |
-| 02_random | Seeded random | Spider Train or custom JSON |
-| 03_jaccard | Question token Jaccard | Spider Train or custom JSON |
-| 04_skeleton | Difficulty-aware structural ranking with global backfill | Spider Train or custom JSON |
-| 05_proposed | Skeleton-first ranking and Jaccard fallback | Synthetic target DB examples |
+Or prepare every variant (includes the template-only pool):
+```bat
+python experiments\00_prepare_pools.py --all-pools --check
+python experiments\00_prepare_pools.py --all-pools
+```
 
-The conventional pool uses the official Train JSON unless pool_json specifies a
-custom JSON. Target database IDs are excluded. For a Train experiment, sampled
-target DBs are excluded instead. The internal example fields are id, db_id,
-question, sql; input aliases are normalized once. Synthetic rows also store
-template questions, difficulty and generation provenance.
+Original needs no API. Deterministic in `template` mode needs no API.
+The ICRL-informed adaptation uses FK traversals and samples, then LLM pair
+generation, keyword reward, textual-feedback call and revised-pair call.
+Easy examples skip refinement; default 60 requested pairs per database,
+balanced across the three skeleton bands. It deduplicates and validates
+read-only SQL, checks structural band/table scope, and rejects empty/all-null
+results. The requested quota is a target, not a guarantee; actual counts are
+saved. A DB must have at least 5 valid examples by default. The deterministic
+generator keeps its existing 14 template families and optional rephrasing
+or direct question generation; it reports actual counts too. SQL execution and
+heuristic checks are not proof of semantic question/SQL alignment.
 
-Synthetic pools are normally prepared automatically once per session, from the
-target schema and DB contents only, not target gold answers. To build a pool
-independently for all databases in the configured split:
+ICRL is a **standalone ICRL-inspired implementation**, based on the schema
+traversal, reward and textual feedback idea from Toteja et al. (COLING 2025,
+https://aclanthology.org/2025.coling-main.692/), and the keyword weights from
+the team's legacy main branch. It is NOT an exact reproduction of the paper
+or the legacy Django implementation. No model parameters are updated.
 
-    python prepare_pool.py --experiment experiments/01_first_run.py --output pools/spider1_dev_synthetic.json
+Outputs:
+```
+pools/spider1_dev_original.json
+pools/spider1_dev_icrl_qwen.json
+pools/spider1_dev_icrl_deepseek.json
+pools/spider1_dev_deterministic_qwen.json
+pools/spider1_dev_deterministic_deepseek.json
+pools/spider1_dev_deterministic_template.json
+pools/*_checkpoint/state.sqlite3
+```
 
-This command resumes interrupted generation or reuses a verified completed pool.
-Its checkpoint is next to the output file. Inspect the JSON and per-db logs, then
-set synthetic_pool_json to "pools/spider1_dev_synthetic.json" in SETTINGS.
-Use a different output name for a different generator or generation setting.
+Each JSON contains provenance, generation settings, rows, summary, and (for
+synthetic pools) per-database generation calls, prompts, responses and failures.
+Each successful API call is checkpointed. If interrupted, rerun the same
+command. A completed pool is reused, not regenerated or overwritten. If
+generation settings/code change, choose a new filename for that pool in the shared catalog; the old pool remains untouched. The experiment
+runner accepts compatible previously frozen pools without regenerating them.
+It checks the saved generator model, pool kind, split, and deterministic
+question mode, plus data/schema compatibility and minimum example count.
 
-Pool identity checks generation settings, code, DB contents, schema and DB
-coverage. Changes in k, final LLMs, repeats and limits can reuse the bank.
-Do not edit a frozen bank during an experiment. Ordinary runs also export
-results/<experiment>/<session>/pools/synthetic_pool.json, which covers just
-the DBs selected for that run. Original generation metadata and raw LLM
-responses remain available in each bank.
+## 01 — Compare the matrix
 
-## Source guide
+Edit `experiments/01_first_run.py`. The pool paths must correspond to the
+generated JSON files. Settings include evaluation dataset, split, limit,
+models, k, repetitions, evaluation mode and timeouts.
 
-| File | Responsibility |
-| --- | --- |
-| experiments/01_first_run.py | Experiment settings |
-| methods.py | Five method entry points |
-| retrieval.py | Random, Jaccard, structural and hybrid ranking |
-| examples.py | Unified few-shot representation and Jaccard |
-| skeleton.py | SQL features, difficulty bands and question patterns |
-| sql_generator.py | 14 deterministic templates and execution validation |
-| question_generation.py | Question prompts, parsing, checks |
-| pools.py / pool_cli.py | Pool creation, loading and independent preparation |
-| runner.py | Sequential experiment flow |
-| run_state.py | SQLite checkpoint and locking |
-| reporting.py | CSV/JSON metrics and summaries |
-| evaluation.py / database.py | Local EX, official evaluator and read-only SQLite |
+```bat
+python experiments\01_first_run.py --check
+python experiments\01_first_run.py --limit 10 --repeats 1
+python experiments\01_first_run.py
+```
 
-## Results and timing
+The first command verifies all inputs without inference. The second is a
+26-run pilot (2 models, 13 configurations, 1 repeat). The third executes
+the 78-run 100-question experiment (provided the pilot completed;
+if a previous run with other settings is unfinished, finish it or use
+`--new` explicitly). Keep settings unchanged to resume an interrupted run.
 
-Each session is under results/<experiment>/<timestamp>/, with config.json,
-manifest.json, evaluation_questions.json, state.sqlite3, source_snapshot,
-pools, runs/<model>/<method>/repeat_<n>, summary_runs.csv/json and
-summary_mean.csv/json.
+To compare only a subset of pools use e.g.:
+```bat
+python experiments\01_first_run.py --pool original --pool deterministic_qwen
+```
+To compare all six prepared pools in one session:
 
-Each run has predictions.csv/jsonl, metrics.json, raw api_calls.jsonl and
-api_failures.jsonl if failures occurred. Official evaluator output is in official/.
-Question-level records keep SQL, gold SQL, prompts, few-shots, draft, raw response,
-accuracy, token counts, and timings.
+```bat
+python experiments\01_first_run.py --all-pools --check
+python experiments\01_first_run.py --all-pools --limit 10 --repeats 1
+python experiments\01_first_run.py --all-pools
+```
 
-| Field | Measurement |
-| --- | --- |
-| draft_sql_generation_seconds | Original draft API time, including reuse; null if absent |
-| retrieval_seconds | Few-shot selection |
-| final_sql_generation_seconds | Original final API time |
-| inference_seconds | Observed online inference through final SQL extraction |
-| logical_latency_seconds | Observed inference plus original cached API durations |
-| predicted_sql_execution_seconds | Predicted SQL execution and fetch; null if skipped |
-| gold_sql_execution_seconds | Gold SQL execution and fetch |
-| evaluation_seconds | Local validation/comparison/preview excluding SQL execution |
-| processing_seconds | Inference plus local scoring |
-| test_suite_seconds | Official evaluator runtime, separately at run level |
+This means 25 configurations per final model (1 zero-shot + 4 selectors ×
+6 pools), or 50 runs for the 10-question single-repeat pilot and 150 runs
+for the default 3 repeats. For the five pools without template-only, use:
 
-Report logical latency for standalone method comparisons; observed latency
-reflects draft reuse and resume. Mean, median, population SD and nearest-rank P95
-are reported at run level and pooled across repetitions. Offline synthetic pool
-preparation is separate from online inference.
+```bat
+python experiments\01_first_run.py --pool original --pool icrl_qwen --pool icrl_deepseek --pool deterministic_qwen --pool deterministic_deepseek
+```
 
-elapsed_seconds includes gaps between invocations; active_seconds excludes gaps.
-After an abrupt stop, active time is recoverable through the last committed
-checkpoint. The duplicate wall_seconds field is removed.
+That gives 126 runs with default repeats. The 100-question full six-pool
+matrix makes 15,000 final inference requests (pool preparation separate).
 
-Re-run the same script with identical settings to resume. Successful API results
-and completed inference/predictions are checkpointed separately. An interruption
-between an external request and its local commit may require repeating that
-request. The latest complete session leads to a fresh timestamped directory.
---new explicitly starts a fresh session. Changed code/settings/input fingerprints
-prevent accidental mixing of results.
+Each pool-subset selection uses its own experiment name. A separate subset
+run performs its own zero-shot baseline. For a shared zero-shot across all
+pools, run the full matrix in one invocation. `--pilot` selects 100 questions,
+first model, one repeat, local EX only. Override `--limit` if needed.
 
-## Upgrade and verification
+For new experiments, copy 01 to a new filename and edit settings. For full Dev,
+set limit=None. For Test, use separate test data and separately prepared
+test pools, and freeze configurations selected on Dev.
 
-Back up or commit your existing project. Replace src/ and experiments/ with the
-new versions (keep any custom experiments backed up and reapply their settings).
-Merge pools/ rather than deleting custom JSON files. Keep data/, results/, .env,
-.venv/ and .git/. Do not resume a partially completed older-code session with
-this release.
+## Results and resumption
 
-The unit tests run without real API requests or Spider files. They include
-regression comparisons to the preceding implementation on a fixed fixture,
-mock Router and evaluator contracts, 30-run resume and independent pool reuse.
-A real Spider/API/evaluator run must still be validated on your machine.
+```
+results/01_first_run/<timestamp>/
+    config.json
+    manifest.json
+    evaluation_questions.json
+    source_snapshot/
+    state.sqlite3
+    pools/<pool_alias>.json
+    runs/<model>/01_zero_shot/repeat_01/
+    runs/<model>/<pool>/<method>/repeat_01/
+    summary_runs.csv / .json
+    summary_mean.csv / .json
+```
+
+Each run includes predictions, prompts, draft SQL, selected examples, SQL results,
+latency/tokens/API calls, official evaluator files and metrics. Summary rows
+distinguish pool alias, pool kind, generator model, final model, method and repeat;
+means and standard deviations are
+grouped by pool/model/method. Official difficulty counts/rates are included
+when the evaluator emits the standard five-column table. Test Suite Accuracy
+is the primary metric; local EX remains a diagnostic. The underlying official
+evaluator is unchanged. No calls to the LLM occur in the evaluator.
+
+With the same settings, code, pools and data, interrupted runs resume from
+SQLite checkpoints. `--new` starts a separate session. Old results are left
+untouched. Source, settings, pool files, data, and evaluator inputs are hashed.
+Physical inference time and logical inference time (including reused draft)
+are both recorded. The pool construction cost is recorded separately in the
+pool JSON; it is not duplicated in online inference timings.
+
+## Offline tests
+
+```bat
+python -m unittest discover -s tests -v
+```
+
+Tests use mock LLM responses and a tiny temporary SQLite dataset. They verify
+pool freezing, cross-domain exclusion, refinement, checkpointing, the 78-run
+matrix, generator-model identity, all six pool variants, per-model/per-repeat
+shared drafts and reporting. They are not a live Spider benchmark.
