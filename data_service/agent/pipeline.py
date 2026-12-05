@@ -233,6 +233,16 @@ def _list_active_fewshots(source: DataSource) -> list[FewShotExample]:
     )
 
 
+def _list_in_domain_fewshots(source: DataSource) -> list:
+    """Per-database synthetic pool. Empty unless a caller injects one.
+
+    Method 6 replaces this with the rows from ``cache/synthetic_pools/<db_id>.json``.
+    Methods 1-5 never call it.
+    """
+    del source
+    return []
+
+
 def _select_fewshots(
     source: DataSource,
     question: str,
@@ -240,13 +250,37 @@ def _select_fewshots(
     examples: list[FewShotExample] | None = None,
     draft_sql: str | None = None,
     exclude: FewShotExample | None = None,
+    in_domain_examples: list | None = None,
 ) -> list[FewShotExample]:
     if not _fewshots_enabled():
         return []
     pool = examples if examples is not None else _list_active_fewshots(source)
+    in_domain = (
+        in_domain_examples
+        if in_domain_examples is not None
+        else _list_in_domain_fewshots(source)
+    )
+    catalog = source.column_catalog if isinstance(source.column_catalog, dict) else {}
+    from repro_config import load as load_repro_config
+
+    strategy = str(load_repro_config().get("selection_strategy") or "full")
+    if strategy == "adaptive_difficulty_router":
+        if not pool and not in_domain:
+            return []
+        from data_service.agent.selection_strategy import select_fewshots
+
+        return select_fewshots(
+            question,
+            pool,
+            strategy=strategy,
+            k=_fewshot_top_k(),
+            draft_sql=draft_sql,
+            catalog=catalog,
+            exclude_ids={exclude.id} if exclude and exclude.id else set(),
+            in_domain_examples=in_domain,
+        )
     if not pool:
         return []
-    catalog = source.column_catalog if isinstance(source.column_catalog, dict) else {}
     return retrieve_similar(
         question,
         pool,
@@ -557,6 +591,7 @@ def _run_query(
     draft_band = None
     draft_trusted = None
     fewshot_ids: list[int] = []
+    route_meta: dict = {}
     plan_text = _plan_text(plan)
 
     notify(progress, "sql_generate", "running")
@@ -600,6 +635,9 @@ def _run_query(
                     draft_sql=draft_sql,
                     exclude=few,
                 )
+                from data_service.agent.selection_strategy import last_selection_meta
+
+                route_meta = last_selection_meta() or {}
                 if picked:
                     fewshot_ids = [
                         int(ex.id)
@@ -862,6 +900,9 @@ def _run_query(
             "fewshot_ids": fewshot_ids,
             "fewshot_draft_band": draft_band,
             "fewshot_draft_trusted": draft_trusted,
+            "predicted_difficulty": route_meta.get("predicted_difficulty"),
+            "routed_method": route_meta.get("routed_method"),
+            "routed_pool": route_meta.get("routed_pool"),
             "rank_direction": rank,
             "planner": empty["metadata"].get("planner"),
             "sql_retry_attempted": sql_retry_attempted,

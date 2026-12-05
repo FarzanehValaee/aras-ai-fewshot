@@ -5,6 +5,8 @@ or rewritten here. ``full`` is the router: keep the predicted skeleton class,
 then rank by skeleton similarity. ``hybrid_skeleton_jaccard`` is Method 5:
 skeleton match first, then question Jaccard until k is full. The other
 strategies change only the choice among the shared pool.
+``adaptive_difficulty_router`` (Method 6) is the exception: it picks the pool
+and the inner strategy from a 4-class draft-SQL difficulty, never from Gold SQL.
 """
 
 from __future__ import annotations
@@ -18,8 +20,10 @@ _TOKEN = re.compile(r"[A-Za-z0-9_]+")
 
 from repro_config import load as load_repro_config
 from data_service.agent.fewshot_skeleton import (
+    EASY,
     HARD,
     MEDIUM,
+    SqlSkeleton,
     _draft_feature_score,
     draft_is_trusted,
     hard_markers,
@@ -36,6 +40,7 @@ STRATEGIES = (
     "jaccard",
     "gold_class_oracle",
     "hybrid_skeleton_jaccard",
+    "adaptive_difficulty_router",
 )
 OFFICIAL_LABELS = frozenset({"easy", "medium", "hard", "extra"})
 
@@ -73,6 +78,21 @@ def predicted_classes(question: str, draft_sql: str | None) -> set[str] | None:
     return None
 
 
+def predict_difficulty_4class(question: str, draft_sql: str | None) -> str:
+    """4-class difficulty from draft SQL only. Never reads Gold SQL.
+
+    A clean parse uses ``SqlSkeleton.from_sql(draft_sql).band4``. An empty
+    or unparseable draft falls back to question wording: any hard marker is
+    ``hard``, otherwise ``medium``.
+    """
+    skeleton = SqlSkeleton.from_sql(draft_sql or "")
+    if skeleton is not None:
+        return skeleton.band4
+    if hard_markers(question):
+        return HARD
+    return MEDIUM
+
+
 def example_class(example: Any, skeleton: Any) -> str:
     """Official label when the row carries one, otherwise its skeleton band."""
     for attr in ("official_hardness", "hardness"):
@@ -93,8 +113,13 @@ def select_fewshots(
     catalog: dict | None = None,
     exclude_ids: set[int] | None = None,
     gold_hardness: str | None = None,
+    in_domain_examples: list | None = None,
 ) -> list:
-    """Return up to ``k`` pool rows. Does not build or modify the pool."""
+    """Return up to ``k`` pool rows. Does not build or modify the pool.
+
+    ``in_domain_examples`` is used only by ``adaptive_difficulty_router``.
+    Other strategies ignore it, so existing callers stay unchanged.
+    """
     cfg = load_repro_config()
     if k is None:
         k = int(cfg["k"])
@@ -103,6 +128,18 @@ def select_fewshots(
     name = normalize_strategy(strategy)
     limit = max(0, min(int(cfg["k_cap"]), int(k)))
     gold = _clean_gold(gold_hardness if gold_hardness is not None else question_gold_hardness())
+    if name == "adaptive_difficulty_router":
+        return _route_adaptive(
+            question,
+            examples,
+            k=limit,
+            seed=seed,
+            draft_sql=draft_sql,
+            catalog=catalog,
+            exclude_ids=exclude_ids,
+            gold_hardness=gold,
+            in_domain_examples=in_domain_examples,
+        )
     classes = predicted_classes(question, draft_sql)
     ranked, scanned_all = _score_pool(
         question,
@@ -187,6 +224,107 @@ def select_fewshots(
 def last_selection_meta() -> dict | None:
     meta = getattr(_tls, "meta", None)
     return dict(meta) if isinstance(meta, dict) else None
+
+
+def _example_ids(rows: list) -> set[int]:
+    ids: set[int] = set()
+    for ex in rows:
+        ex_id = getattr(ex, "id", None)
+        if ex_id is not None:
+            ids.add(int(ex_id))
+    return ids
+
+
+def _route_adaptive(
+    question: str,
+    static_examples: list,
+    *,
+    k: int,
+    seed: int,
+    draft_sql: str | None,
+    catalog: dict | None,
+    exclude_ids: set[int] | None,
+    gold_hardness: str | None,
+    in_domain_examples: list | None,
+) -> list:
+    """Method 6. Pool and strategy follow the draft-SQL 4-class band."""
+    pred_band = predict_difficulty_4class(question, draft_sql)
+    static_pool = list(static_examples or [])
+    in_domain = list(in_domain_examples or [])
+    blocked = set(exclude_ids or ())
+    if pred_band in {EASY, MEDIUM}:
+        picked = select_fewshots(
+            question,
+            static_pool,
+            strategy="full",
+            k=k,
+            seed=seed,
+            draft_sql=draft_sql,
+            catalog=catalog,
+            exclude_ids=blocked,
+            gold_hardness=gold_hardness,
+        )
+        if len(picked) < k:
+            more = select_fewshots(
+                question,
+                static_pool,
+                strategy="jaccard",
+                k=k - len(picked),
+                seed=seed,
+                draft_sql=draft_sql,
+                catalog=catalog,
+                exclude_ids=blocked | _example_ids(picked),
+                gold_hardness=gold_hardness,
+            )
+            have = {id(ex) for ex in picked}
+            picked = picked + [ex for ex in more if id(ex) not in have]
+        routed_method = "full"
+        routed_pool = "static_cross_db"
+    elif pred_band == HARD and in_domain:
+        picked = select_fewshots(
+            question,
+            in_domain,
+            strategy="hybrid_skeleton_jaccard",
+            k=k,
+            seed=seed,
+            draft_sql=draft_sql,
+            catalog=catalog,
+            exclude_ids=blocked,
+            gold_hardness=gold_hardness,
+        )
+        routed_method = "hybrid_skeleton_jaccard"
+        routed_pool = "in_domain_synthetic"
+    else:
+        picked = select_fewshots(
+            question,
+            static_pool,
+            strategy="jaccard",
+            k=k,
+            seed=seed,
+            draft_sql=draft_sql,
+            catalog=catalog,
+            exclude_ids=blocked,
+            gold_hardness=gold_hardness,
+        )
+        routed_method = "jaccard"
+        routed_pool = "static_cross_db"
+    inner = last_selection_meta() or {}
+    _tls.meta = {
+        "selection_strategy": "adaptive_difficulty_router",
+        "predicted_difficulty": pred_band,
+        "routed_method": routed_method,
+        "routed_pool": routed_pool,
+        "predicted_class": inner.get("predicted_class"),
+        "gold_hardness": gold_hardness,
+        "selected_fewshot_ids": [
+            int(ex.id) for ex in picked if getattr(ex, "id", None) is not None
+        ],
+        "similarity_scores": list(inner.get("similarity_scores") or []),
+        "num_candidates_scanned": inner.get("num_candidates_scanned"),
+        "skeleton_predicted": _draft_public(draft_sql),
+        "retrieval_mode": routed_method,
+    }
+    return picked
 
 
 def _clean_gold(label: str | None) -> str | None:

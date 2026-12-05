@@ -89,6 +89,7 @@ def _resolve(raw: dict[str, Any]) -> dict[str, Any]:
     jaccard_clean = dict(raw.get("jaccard_clean") or {})
     deterministic_ring_sql = dict(raw.get("deterministic_ring_sql") or {})
     deterministic_no_rephrase = dict(raw.get("deterministic_no_rephrase") or {})
+    adaptive_difficulty_router = dict(raw.get("adaptive_difficulty_router") or {})
     weights = dict(_need(similarity, "feature_weights"))
     scores = dict(_need(icrl, "keyword_scores"))
 
@@ -259,6 +260,32 @@ def _resolve(raw: dict[str, Any]) -> dict[str, Any]:
             selection_strategy="hybrid_skeleton_jaccard",
             use_llm_rephrase=False,
         ),
+        "adaptive_difficulty_router": {
+            "pool": str(
+                adaptive_difficulty_router.get("pool")
+                or "benchmark/fewshot_pool_strict_en.json"
+            ),
+            "results_dir": str(
+                adaptive_difficulty_router.get("results_dir")
+                or "results/adaptive_difficulty_router"
+            ),
+            "row_limit": int(adaptive_difficulty_router.get("row_limit", 0)),
+            "few_shot_k": int(adaptive_difficulty_router.get("few_shot_k", 5)),
+            "selection_strategy": str(
+                adaptive_difficulty_router.get("selection_strategy")
+                or "adaptive_difficulty_router"
+            ),
+            "disable_fewshots": bool(
+                adaptive_difficulty_router.get("disable_fewshots", False)
+            ),
+            "pool_source": str(
+                adaptive_difficulty_router.get("pool_source")
+                or "dual_static_and_in_domain"
+            ),
+            "use_llm_rephrase": bool(
+                adaptive_difficulty_router.get("use_llm_rephrase", True)
+            ),
+        },
     }
 
 
