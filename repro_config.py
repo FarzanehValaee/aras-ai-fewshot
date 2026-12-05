@@ -15,8 +15,92 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_PATH = ROOT / "configs" / "repro.yaml"
+CANONICAL_STATIC_POOL = "benchmark/fewshot_pool_strict_en.json"
+CANONICAL_STATIC_POOL_SIZE = 630
+STATIC_POOL_PROFILES = frozenset(
+    {
+        "baseline_clean",
+        "random_clean",
+        "jaccard_clean",
+        "adaptive_difficulty_router",
+    }
+)
+_TRAIN_POOL_MARKERS = ("train_spider", "train_others")
 
 _CACHE: dict[str, Any] | None = None
+
+
+def _reject_train_pool(path: str, *, where: str) -> None:
+    text = str(path or "").replace("\\", "/").lower()
+    if any(marker in text for marker in _TRAIN_POOL_MARKERS):
+        raise ValueError(
+            f"{where} points at Spider train ({path}). "
+            f"Methods 2, 3, 4, and 6 must use {CANONICAL_STATIC_POOL}."
+        )
+
+
+def _locked_static_pool(raw: Any, *, profile: str) -> str:
+    """Pin a static-pool profile to the 630-example English pool."""
+    pool = str(raw or CANONICAL_STATIC_POOL).strip().replace("\\", "/")
+    _reject_train_pool(pool, where=f"{profile}.pool")
+    if pool != CANONICAL_STATIC_POOL:
+        raise ValueError(
+            f"{profile}.pool must be {CANONICAL_STATIC_POOL}, got {pool!r}"
+        )
+    return CANONICAL_STATIC_POOL
+
+
+def assert_static_pool(
+    path: str | Path | None,
+    examples: Any,
+    *,
+    allow_custom_pool: bool = False,
+) -> None:
+    """Refuse a train split, and require 630 examples unless explicitly allowed."""
+    text = "" if path is None else str(path).replace("\\", "/")
+    _reject_train_pool(text, where="static pool")
+    if allow_custom_pool:
+        return
+    if not text.lower().endswith(CANONICAL_STATIC_POOL.lower()):
+        raise ValueError(
+            f"static pool must be {CANONICAL_STATIC_POOL}, got {text or '(empty)'}"
+        )
+    size = len(examples)
+    if size != CANONICAL_STATIC_POOL_SIZE:
+        raise ValueError(
+            f"static pool {text} has {size} examples; "
+            f"expected {CANONICAL_STATIC_POOL_SIZE}"
+        )
+
+
+def profile_pool_facts(cfg: dict[str, Any], profile_name: str, root: Path) -> dict[str, Any]:
+    """Resolved static-pool identity for one profile. Loads the file when used."""
+    profile = dict(cfg.get(profile_name) or {})
+    if profile_name == "zero_shot_clean" or bool(profile.get("disable_fewshots")):
+        source = "none"
+    else:
+        source = str(profile.get("pool_source") or "static")
+    if source in {"none", "in_domain_deterministic"}:
+        return {
+            "profile": profile_name,
+            "pool_source": source,
+            "static_pool_path": None,
+            "static_pool_size": None,
+        }
+    rel = str(profile.get("pool") or "")
+    path = Path(rel)
+    if not path.is_absolute():
+        path = (root / path).resolve()
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(payload, dict):
+        payload = payload.get("examples") or payload.get("items") or []
+    assert_static_pool(path, payload, allow_custom_pool=False)
+    return {
+        "profile": profile_name,
+        "pool_source": source,
+        "static_pool_path": str(path),
+        "static_pool_size": len(payload),
+    }
 
 
 def _need(node: dict, key: str) -> Any:
@@ -109,11 +193,10 @@ def _resolve(raw: dict[str, Any]) -> dict[str, Any]:
     paths["train"] = _env_str("SPIDER_TRAIN", paths.get("train") or "")
     paths["dev"] = _env_str("SPIDER_DEV", paths.get("dev") or paths["items"])
     paths["tables"] = _env_str("SPIDER_TABLES", paths.get("tables") or "")
-    default_pool = (
-        paths.get("pool")
-        or baseline_clean.get("pool")
-        or "benchmark/fewshot_pool_strict_en.json"
-    )
+    default_pool = CANONICAL_STATIC_POOL
+    env_pool = os.environ.get("SPIDER_POOL")
+    if env_pool:
+        _reject_train_pool(env_pool, where="SPIDER_POOL")
     paths["pool"] = _env_str("SPIDER_POOL", default_pool)
     if not str(paths.get("results_dir") or "").strip():
         paths["results_dir"] = str(
@@ -197,11 +280,8 @@ def _resolve(raw: dict[str, Any]) -> dict[str, Any]:
         "paths": {key: str(value) for key, value in paths.items()},
         "pool_build": pool_build,
         "baseline_clean": {
-            "pool": str(
-                baseline_clean.get("pool")
-                or paths.get("pool")
-                or "benchmark/fewshot_pool_strict_en.json"
-            ),
+            "pool": _locked_static_pool(baseline_clean.get("pool"), profile="baseline_clean"),
+            "pool_source": "static",
             "results_dir": str(
                 baseline_clean.get("results_dir") or "results/baseline_clean"
             ),
@@ -225,9 +305,8 @@ def _resolve(raw: dict[str, Any]) -> dict[str, Any]:
             "disable_fewshots": bool(zero_shot_clean.get("disable_fewshots", True)),
         },
         "random_clean": {
-            "pool": str(
-                random_clean.get("pool") or "benchmark/fewshot_pool_strict_en.json"
-            ),
+            "pool": _locked_static_pool(random_clean.get("pool"), profile="random_clean"),
+            "pool_source": "static",
             "results_dir": str(random_clean.get("results_dir") or "results/random_clean"),
             "row_limit": int(random_clean.get("row_limit", icrl.get("row_limit", 0))),
             "few_shot_k": int(random_clean.get("few_shot_k", 5)),
@@ -235,9 +314,8 @@ def _resolve(raw: dict[str, Any]) -> dict[str, Any]:
             "disable_fewshots": bool(random_clean.get("disable_fewshots", False)),
         },
         "jaccard_clean": {
-            "pool": str(
-                jaccard_clean.get("pool") or "benchmark/fewshot_pool_strict_en.json"
-            ),
+            "pool": _locked_static_pool(jaccard_clean.get("pool"), profile="jaccard_clean"),
+            "pool_source": "static",
             "results_dir": str(
                 jaccard_clean.get("results_dir") or "results/jaccard_clean"
             ),
@@ -261,9 +339,9 @@ def _resolve(raw: dict[str, Any]) -> dict[str, Any]:
             use_llm_rephrase=False,
         ),
         "adaptive_difficulty_router": {
-            "pool": str(
-                adaptive_difficulty_router.get("pool")
-                or "benchmark/fewshot_pool_strict_en.json"
+            "pool": _locked_static_pool(
+                adaptive_difficulty_router.get("pool"),
+                profile="adaptive_difficulty_router",
             ),
             "results_dir": str(
                 adaptive_difficulty_router.get("results_dir")

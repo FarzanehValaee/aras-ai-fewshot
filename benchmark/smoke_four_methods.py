@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from data_service.agent.selection_strategy import last_selection_meta, select_fewshots
+from repro_config import assert_static_pool
 from repro_config import load as load_repro_config
 from repro_config import overlay as overlay_repro
 
@@ -73,6 +74,7 @@ def main() -> None:
     questions = _load_jsonl(questions_path)[:SMOKE_N]
     pool_path = ROOT / "benchmark" / "fewshot_pool_strict_en.json"
     pool = _load_pool(pool_path)
+    assert_static_pool(pool_path, pool, allow_custom_pool=False)
     if len(questions) < SMOKE_N:
         raise SystemExit(f"need {SMOKE_N} smoke questions, found {len(questions)}")
     if not pool:
@@ -83,6 +85,9 @@ def main() -> None:
         "smoke_n": SMOKE_N,
         "pool": str(pool_path.relative_to(ROOT)),
         "pool_size": len(pool),
+        "static_pool_path": str(pool_path.resolve()),
+        "static_pool_size": len(pool),
+        "pool_source": "static",
         "questions": str(questions_path.relative_to(ROOT)),
         "live_inference": False,
         "live_inference_note": (

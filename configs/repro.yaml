@@ -49,6 +49,7 @@ icrl:
 # beside these filenames so a full run is never overwritten.
 baseline_clean:
   pool: benchmark/fewshot_pool_strict_en.json
+  pool_source: static
   results_dir: results/baseline_clean
   row_limit: 0
 # Method 1: English zero-shot. No retrieved examples; SQL_GENERATION_RULES stay on.
@@ -61,6 +62,7 @@ zero_shot_clean:
 # Method 3: same pool as Method 2, random k=5 (no similarity rank).
 random_clean:
   pool: benchmark/fewshot_pool_strict_en.json
+  pool_source: static
   results_dir: results/random_clean
   row_limit: 0
   few_shot_k: 5
@@ -69,6 +71,7 @@ random_clean:
 # Method 4: same pool, question-token Jaccard rank.
 jaccard_clean:
   pool: benchmark/fewshot_pool_strict_en.json
+  pool_source: static
   results_dir: results/jaccard_clean
   row_limit: 0
   few_shot_k: 5
