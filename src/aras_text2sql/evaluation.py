@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 from collections import Counter
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from time import perf_counter
 from .database import execute
@@ -81,6 +82,44 @@ def _inline(sql):
     if not sql or any(c in sql for c in "\r\n\t"):
         raise ValueError("SQL cannot be represented on a single official evaluator line")
     return sql
+
+
+def load_spider_hardness(suite):
+    """Load the Test Suite's Spider parser and official hardness classifier."""
+    for name in ("evaluation.py", "process_sql.py", "exec_eval.py", "parse.py"):
+        if not (suite/name).is_file():
+            raise FileNotFoundError(f"Spider hardness evaluator missing: {suite/name}")
+    spec = spec_from_file_location("_aras_spider_evaluator", suite/"evaluation.py")
+    module = module_from_spec(spec)
+    sibling_names = ("process_sql", "exec_eval", "parse")
+    previous = {name: sys.modules.pop(name) for name in sibling_names if name in sys.modules}
+    sys.path.insert(0, str(suite))
+    try:
+        spec.loader.exec_module(module)
+        parser = sys.modules[module.get_sql.__module__]
+    finally:
+        sys.path.remove(str(suite))
+        for name in sibling_names:
+            sys.modules.pop(name, None)
+        sys.modules.update(previous)
+    evaluator = module.Evaluator()
+
+    def classify(draft, catalog):
+        if not draft:
+            return None
+        schema = module.Schema({table.lower(): [col["name"].lower() for col in columns]
+                                for table, columns in catalog.items()})
+        try:
+            tokens = parser.tokenize(_inline(draft))
+            aliases = parser.get_tables_with_alias(schema.schema, tokens)
+            end, sql = parser.parse_sql(tokens, 0, aliases, schema)
+            if any(token != ";" for token in tokens[end:]):
+                return None
+            return evaluator.eval_hardness(sql)
+        except (AssertionError, KeyError, IndexError, ValueError, TypeError, RecursionError):
+            return None
+
+    return classify
 
 def official_score(folder, rows, suite, timeout):
     folder.mkdir(parents=True,exist_ok=True)

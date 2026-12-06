@@ -3,7 +3,7 @@ The method entry points. All share the same final SQL prompt.
 """
 
 from .retrieval import random_fewshot, jaccard_fewshot, skeleton_fewshot, hybrid_fewshot
-from .skeleton import EASY, MEDIUM, HARD, draft_is_trusted, hard_markers, sql_skeleton
+from .skeleton import EASY, MEDIUM, HARD, hard_markers, sql_skeleton
 
 ADAPTIVE_METHOD = "06_adaptive"
 
@@ -22,26 +22,26 @@ def zero_shot():
     return [], {}
 
 
-def adaptive_route(question, pools, draft):
-    """Choose a selector and a member of the configured pool pair."""
-    skeleton = sql_skeleton(draft or "")
-    difficulty = skeleton.band4 if skeleton else (HARD if hard_markers(question) else MEDIUM)
-    if difficulty == EASY and draft_is_trusted(question, skeleton):
-        return "01_zero_shot", None, difficulty
-    if difficulty in {EASY, MEDIUM}:
-        return "04_skeleton", "icrl", difficulty
-    if difficulty == HARD and pools["deterministic"]:
-        return "05_hybrid", "deterministic", difficulty
-    return "03_jaccard", "icrl", difficulty
+def adaptive_route(question, draft, spider_difficulty=None):
+    """Choose a selector from the draft's estimated difficulty."""
+    difficulty = spider_difficulty
+    if difficulty is None:
+        skeleton = sql_skeleton(draft or "")
+        difficulty = skeleton.band4 if skeleton else (HARD if hard_markers(question) else MEDIUM)
+    if difficulty == EASY:
+        return "01_zero_shot", difficulty
+    if difficulty in {MEDIUM, HARD}:
+        return "04_skeleton", difficulty
+    return "03_jaccard", difficulty
 
 
-def retrieve(method, question, pool, *, k, seed, draft, catalog):
+def retrieve(method, question, pool, *, k, seed, draft, catalog, spider_difficulty=None):
     if method == ADAPTIVE_METHOD:
-        routed, kind, difficulty = adaptive_route(question, pool, draft)
-        examples = pool[kind] if kind else []
-        picked, meta = retrieve(routed, question, examples, k=k, seed=seed, draft=draft, catalog=catalog)
+        routed, difficulty = adaptive_route(question, draft, spider_difficulty)
+        picked, meta = retrieve(routed, question, pool, k=k, seed=seed, draft=draft, catalog=catalog)
         return picked, {**meta, "strategy": METHODS[method], "routed_method": routed,
-                        "routed_pool_kind": kind, "predicted_difficulty": difficulty}
+                        "predicted_difficulty": difficulty,
+                        "difficulty_source": "spider" if spider_difficulty else "heuristic_fallback"}
     if method == "01_zero_shot":
         picked, meta = zero_shot()
         k = 0

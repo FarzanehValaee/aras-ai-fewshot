@@ -13,10 +13,10 @@ from pathlib import Path
 from time import perf_counter
 from .artifacts import file_hash, fingerprint, atomic_bytes, write_json, new_run_id, read_json, write_jsonl
 from .dataset import SpiderDataset
-from .evaluation import check_suite, local_score, official_score
+from .evaluation import check_suite, load_spider_hardness, local_score, official_score
 from .llm import RouterClient, DownstreamError
 from .methods import ADAPTIVE_METHOD, METHODS, DRAFT_METHODS, retrieve
-from .pool_specs import adaptive_pool_pairs, validate_specs
+from .pool_specs import validate_specs
 from .examples import items_to_examples
 from .prompts import sql_prompt, PROMPT_VERSION
 from .run_state import RunState, run_lock, read_done
@@ -66,14 +66,6 @@ def prepare(settings):
     for db in dbs: data.schema(db); data.database(db)
     from .pool_cli import validate_variant
     validate_specs(s.get("pools"), ROOT)
-    if ADAPTIVE_METHOD in s["methods"]:
-        pairs = adaptive_pool_pairs(s["pools"])
-        if s["methods"] == [ADAPTIVE_METHOD]:
-            if not pairs:
-                raise ValueError("06_adaptive requires an ICRL and an LLM-generated deterministic pool from the same generator")
-            members = {alias for pair in pairs.values() for alias in pair["members"].values()}
-            s["pools"] = {name: spec for name, spec in s["pools"].items() if name in members}
-        s["adaptive_pairs"] = pairs
     uses_pool = any(m != "01_zero_shot" for m in s["methods"])
     if uses_pool and not s["pools"]:
         raise ValueError("Few-shot methods require at least one prepared pool")
@@ -84,11 +76,12 @@ def prepare(settings):
             if not path.is_file():
                 raise FileNotFoundError(f"Run experiments/00_prepare_pools.py first: {path}")
             bundles[name] = validate_variant(path, spec, data, dbs, s["k"])
+    uses_spider_hardness = ADAPTIVE_METHOD in s["methods"]
     suite=check_suite(ROOT/s["suite_dir"],dbs) if s["evaluator"]=="both" else None
-    if suite:
+    if suite or uses_spider_hardness:
         import importlib.util
         missing=[m for m in ("sqlparse","nltk","tqdm","func_timeout") if importlib.util.find_spec(m) is None]
-        if missing: raise RuntimeError("Install evaluator dependencies: pip install -e .[evaluation]; missing "+", ".join(missing))
+        if missing: raise RuntimeError("Install Spider evaluator dependencies: pip install -e .[evaluation]; missing "+", ".join(missing))
         from nltk.tokenize import word_tokenize
         try:
             word_tokenize("SELECT name FROM employee")
@@ -106,8 +99,14 @@ def signature(s,data,cases,dbs,bundles,suite):
         # Distilled database contents are hashed, not just path names.
         inputs["distilled_databases"]={f"{db}/{p.name}":file_hash(p) for db in dbs
                                         for p in sorted((suite/"database"/db).glob("*.sqlite"))}
+    hardness_scripts = {}
+    if ADAPTIVE_METHOD in s["methods"] and not suite:
+        hardness_scripts["adaptive_hardness_scripts"] = {
+            p.name: file_hash(p) for p in (ROOT/s["suite_dir"]).glob("*.py")
+        }
     return {"settings":s,"cases_sha256":fingerprint(cases),"pool_sha256":{name:fingerprint(bundle) for name,bundle in bundles.items()},
             "inputs":inputs,"source_sha256":files,"prompt_version":PROMPT_VERSION,
+            **hardness_scripts,
             "router_base_url_sha256":fingerprint(os.environ.get("ROUTER_BASE_URL","http://127.0.0.1:8101"))}
 
 
@@ -129,7 +128,7 @@ def get_call(state,router,s,group,key,model,prompt,*,question_generation=False):
 
 
 def infer_question(state, router, s, case, schema, catalog, pool, label, model, method, repeat, seed, group, pool_name,
-                   *, baseline_drafts=None):
+                   *, baseline_drafts=None, spider_hardness=None):
     start = perf_counter()
     qid, question = case["question_id"], case["question"]
     base_prompt = sql_prompt(question, schema)
@@ -151,15 +150,17 @@ def infer_question(state, router, s, case, schema, catalog, pool, label, model, 
         else:
             draft_call, reused = get_call(state, router, s, draft_group, draft_key, model, base_prompt)
         draft = extract_sql(draft_call["answer"])
-    pool_spec = s["adaptive_pairs"][pool_name] if method == ADAPTIVE_METHOD else s["pools"].get(pool_name, {})
+    pool_spec = s["pools"].get(pool_name, {})
     retrieval_start = perf_counter()
+    difficulty = spider_hardness(draft, catalog) if method == ADAPTIVE_METHOD and spider_hardness else None
     picked, meta = retrieve(method, question, pool, k=s["k"], seed=seed, draft=draft,
-                            catalog=catalog)
+                            catalog=catalog, spider_difficulty=difficulty)
     retrieval_seconds = perf_counter()-retrieval_start
     routed_method = meta.get("routed_method", method)
     use_draft_as_final = method == ADAPTIVE_METHOD and routed_method == "01_zero_shot"
     if method == ADAPTIVE_METHOD:
-        meta["routed_pool"] = "none" if use_draft_as_final else pool_spec["members"][meta["routed_pool_kind"]]
+        meta["routed_pool"] = "none" if use_draft_as_final else pool_name
+        meta["routed_pool_kind"] = None if use_draft_as_final else pool_spec["kind"]
     if use_draft_as_final:
         final_prompt = base_prompt
         final, final_cached = draft_call, reused
@@ -183,7 +184,7 @@ def infer_question(state, router, s, case, schema, catalog, pool, label, model, 
         "draft_sql":draft, "draft_prompt":base_prompt if draft_call else None,
         "draft_raw_answer":draft_call["answer"] if draft_call else None,
         "draft_reused":reused, "draft_source_group":draft_group, "final_reused":final_cached, "predicted_sql":predicted, "raw_answer":final["answer"],
-        **({"draft_from_baseline": draft_baseline, "pool_members": pool_spec["members"]} if method==ADAPTIVE_METHOD else {}),
+        **({"draft_from_baseline": draft_baseline} if method==ADAPTIVE_METHOD else {}),
         "final_prompt":final_prompt, "fewshots":[{"id":e.id, "db_id":e.db_id,
             "question":e.question, "sql":e.sql} for e in picked],
         "retrieval":meta, "retrieval_seconds":retrieval_seconds,
@@ -195,24 +196,21 @@ def infer_question(state, router, s, case, schema, catalog, pool, label, model, 
     }
 
 def run_group(state,folder,s,data,cases,schemas,examples,suite,router,
-              label,model,method,repeat,seed,group,began,pool_name,*,baseline_drafts=None):
+              label,model,method,repeat,seed,group,began,pool_name,*,baseline_drafts=None,spider_hardness=None):
     with state.track_time(group):
         print("Running:",group,flush=True)
         dest=folder/"runs"/group
-        pool_spec = s["adaptive_pairs"][pool_name] if method == ADAPTIVE_METHOD else s["pools"].get(pool_name, {})
+        pool_spec = s["pools"].get(pool_name, {})
         for i,case in enumerate(cases,1):
             qid, db = case["question_id"], case["db_id"]
             if read_done(state,"prediction",group,qid) is not None: continue
             inference = read_done(state,"inference",group,qid)
             if inference is None:
                 schema, catalog = schemas[db]
-                if method == ADAPTIVE_METHOD:
-                    pool = {kind: examples[alias][db] for kind, alias in pool_spec["members"].items()}
-                else:
-                    pool = [] if pool_name=="none" else (examples[pool_name] if pool_spec["kind"]=="original" else examples[pool_name][db])
+                pool = [] if pool_name=="none" else (examples[pool_name] if pool_spec["kind"]=="original" else examples[pool_name][db])
                 inference = infer_question(state,router,s,case,schema,catalog,pool,
                                            label,model,method,repeat,seed,group,pool_name,
-                                           baseline_drafts=baseline_drafts)
+                                           baseline_drafts=baseline_drafts,spider_hardness=spider_hardness)
                 state.save("inference",group,qid,inference)
             score_start = perf_counter()
             score = local_score(data.database(db),case["gold_sql"],inference["predicted_sql"],
@@ -226,8 +224,6 @@ def run_group(state,folder,s,data,cases,schemas,examples,suite,router,
         metrics={**stats(rows),"model_label":label,"model":model,"method":method,"repeat":repeat,"pool":pool_name,
                  "seed":seed if method in {"02_random", ADAPTIVE_METHOD} else None,"started_at":began["started_at"]}
         metrics.update(pool_kind=pool_spec.get("kind"),pool_model=pool_spec.get("model"),pool_question_mode=pool_spec.get("question_mode"))
-        if method == ADAPTIVE_METHOD:
-            metrics["pool_members"] = pool_spec["members"]
         if suite:
             metrics.update(official_score(dest/"official",rows,suite,s["evaluator_timeout"]))
         metrics["actual_api_calls"]=sum(c["state"]=="done" for c in calls_for(state,group))
@@ -255,11 +251,10 @@ def session_timing(state, manifest, end):
 def session(settings, *, experiment_name, force_new=False, check_only=False, router=None, baseline=None):
     invocation_start, invocation_at = perf_counter(), now()
     s,data,cases,dbs,bundles,suite=prepare(settings)
+    spider_hardness = load_spider_hardness(suite or (ROOT/s["suite_dir"]).resolve()) if ADAPTIVE_METHOD in s["methods"] else None
     planned=sum(1 for _ in experiment_groups(s))
     print(f"{experiment_name}: {len(cases)} questions, {len(dbs)} DBs, {planned} runs",flush=True)
     print("Models:",s["models"],"| Pools:",list(bundles),"| Evaluator:",s["evaluator"],flush=True)
-    if ADAPTIVE_METHOD in s["methods"]:
-        print("Adaptive pairs:", list(s["adaptive_pairs"]) or "none; skipping 06_adaptive", flush=True)
     if baseline:
         old_signature = read_json(baseline/"manifest.json")["signature"]
         sig = signature(s,data,cases,dbs,bundles,suite)
@@ -340,7 +335,7 @@ def session(settings, *, experiment_name, force_new=False, check_only=False, rou
                         state.save("run_info",group,"start",began)
                     metrics=run_group(state,folder,s,data,cases,schemas,examples,suite,router,
                                       label,model,method,repeat,seed,group,began,pool_name,
-                                      baseline_drafts=baseline_drafts)
+                                      baseline_drafts=baseline_drafts,spider_hardness=spider_hardness)
                     summaries(state,folder,s)
                     print(f"  EX: {metrics['local_execution_accuracy']:.2%}",flush=True)
                     if suite:

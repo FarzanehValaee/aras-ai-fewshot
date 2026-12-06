@@ -13,22 +13,24 @@ planner or SQL-repair agent is required.
 | 03_jaccard | Question-token Jaccard | all selected variants | no |
 | 04_skeleton | Difficulty-aware structural ranking | all selected variants | yes |
 | 05_hybrid | SQL skeleton first, question Jaccard backfill | all selected variants | yes |
-| 06_adaptive | Route each question to zero-shot or choose a selector and pool | ICRL + deterministic pairs by generator model | yes |
+| 06_adaptive | Use draft difficulty to choose zero-shot, Skeleton, or Jaccard | each selected pool independently | yes |
 
-Each Method 6 group uses a fixed final model and an ICRL/deterministic pair
-from one generator model. An easy draft that covers the question's structural
-cues is returned as the zero-shot answer. Other easy and medium questions
-use method 4's skeleton retrieval and global structural backfill on ICRL. Hard questions use
-hybrid on deterministic, and extra-hard questions use Jaccard on ICRL.
-If the draft has no SQL skeleton, difficulty falls back to the question's
-hard markers. Predictions record the selected method and pool.
+Each Method 6 group uses a fixed final model and one selected pool. The
+official Spider hardness classifier labels the draft SQL using the target
+schema. Easy questions return the draft, medium and hard questions use
+method 4's Skeleton selector, and extra-hard questions use method 3's
+Jaccard selector. Drafts unsupported by Spider's parser fall back to the
+local structural heuristic and then to question wording if needed.
+Predictions record the difficulty source, method and pool. Method 6 needs
+the Spider Test Suite scripts and evaluation dependencies in local evaluation
+mode as well.
 
 The old `05_proposed` is now named `05_hybrid` because the retrieval algorithm
 can work with any pool. Its algorithm, and the other selectors, are retained.
 The previous results remain separate and valid for the earlier protocol.
 
-**Default design:** (1 + 4 × 5 + 2 pairs) × 2 models × 3 repeats = 138 runs (1,380
-predictions for the configured 10 questions). Zero-shot runs only once per model/repeat,
+With two models and five pools, the design has (1 + 5 × 5) × 2 models × 3 repeats
+= 156 runs. Zero-shot runs only once per model/repeat,
 not per pool. Draft-based methods reuse exactly the zero-shot SQL for the
 same final model, repeat, and question, across every selected pool. Drafts
 are NOT shared between final models or repeats. The generator model used to
@@ -184,17 +186,16 @@ python experiments\01_first_run.py --limit 10 --repeats 1
 python experiments\01_first_run.py
 ```
 
-The first command verifies all inputs without inference. The second is a
-46-run pilot (2 models, 23 configurations, 1 repeat). The third executes
-the default 138-run, 10-question experiment (provided the pilot completed;
-if a previous run with other settings is unfinished, finish it or use
-`--new` explicitly). Keep settings unchanged to resume an interrupted run.
+The first command verifies all inputs without inference. The second runs
+10 questions with one repeat. The third uses the settings in the script.
+Keep settings unchanged to resume an interrupted run, or use `--new` to
+start a fresh run.
 
 To compare only a subset of pools use e.g.:
 ```bat
-python experiments\01_first_run.py --pool original --pool deterministic_qwen
+python experiments\01_first_run.py --pool icrl_qwen --pool deterministic_qwen
 ```
-To select all five evaluation pools in one session:
+To select all configured evaluation pools in one session:
 
 ```bat
 python experiments\01_first_run.py --all-pools --check
@@ -202,14 +203,9 @@ python experiments\01_first_run.py --all-pools --limit 10 --repeats 1
 python experiments\01_first_run.py --all-pools
 ```
 
-The evaluation selects the same five pools by default. To list them explicitly, use:
-
-```bat
-python experiments\01_first_run.py --pool original --pool icrl_qwen --pool icrl_deepseek --pool deterministic_qwen --pool deterministic_deepseek
-```
-
-Use `--adaptive-only` to run only method 6. With the default pool selection,
-it runs 12 groups (2 final models × 2 pool pairs × 3 repeats).
+Run only method 6 with one pool using, for example,
+`python experiments\01_first_run.py --adaptive-only --pool icrl_qwen`.
+Repeat `--pool` to run separate groups for additional pools.
 
 Each pool-subset selection uses its own experiment name. A separate subset
 run performs its own zero-shot baseline. For a shared zero-shot across all
