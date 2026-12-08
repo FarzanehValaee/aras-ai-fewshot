@@ -67,6 +67,13 @@ def prepare(settings):
     from .pool_cli import validate_variant
     validate_specs(s.get("pools"), ROOT)
     uses_pool = any(m != "01_zero_shot" for m in s["methods"])
+    if uses_pool and s.get("match_pool_model"):
+        model_ids = set(s["models"].values())
+        s["pools"] = {name: spec for name, spec in s["pools"].items() if spec["model"] in model_ids}
+        pool_model_ids = {spec["model"] for spec in s["pools"].values()}
+        s["models"] = {label: model for label, model in s["models"].items() if model in pool_model_ids}
+        if not s["models"]:
+            raise ValueError("No selected pool matches an enabled model by generator model ID")
     if uses_pool and not s["pools"]:
         raise ValueError("Few-shot methods require at least one prepared pool")
     bundles = {}

@@ -17,11 +17,13 @@ def group_name(label,method,repeat):
 
 
 def experiment_groups(settings):
-    """Zero-shot once per model/repeat, then every retrieval × selected pool."""
+    """Zero-shot once per model/repeat, then each matching retrieval/pool combination."""
     for label,model in settings["models"].items():
+        pools = [name for name, spec in settings["pools"].items()
+                 if not settings.get("match_pool_model") or spec["model"] == model]
         for repeat in range(1,settings["repeats"]+1):
             for method in sorted(settings["methods"]):
-                names = ["none"] if method == "01_zero_shot" else settings["pools"]
+                names = ["none"] if method == "01_zero_shot" else pools
                 for pool in names:
                     group = group_name(label,method,repeat) if pool=="none" else f"{label}/{pool}/{method}/repeat_{repeat:02d}"
                     yield label,model,method,pool,repeat,group
