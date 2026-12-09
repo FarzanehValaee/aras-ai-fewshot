@@ -255,6 +255,33 @@ def session_timing(state, manifest, end):
         "active_seconds": state.active_seconds("session"),
     }
 
+
+def resume_utf8_fix(folder, manifest, sig):
+    """Keep the original checkpoint identity for the Spider UTF-8 fix."""
+    previous = manifest["signature"]
+    sources = "source_sha256"
+    if "utf8_fix_sources" in manifest:
+        return {**previous, sources: manifest["utf8_fix_sources"]} == sig
+    before, after = previous[sources], sig[sources]
+    changed = {name.replace("\\", "/") for name in before.keys() | after.keys()
+               if before.get(name) != after.get(name)}
+    if (manifest.get("git_commit") != "6a203d321a3ab50fb3e399508b98bfd1966b4830"
+            or manifest.get("last_error_type") != "RuntimeError"
+            or changed != {"src/aras_text2sql/database.py", "src/aras_text2sql/runner.py"}
+            or {**previous, sources: after} != sig):
+        return False
+    state = RunState(folder, previous)
+    if any("Could not decode to UTF-8" in row.get("error", "")
+           for group in state.groups("prediction")
+           for _, _, row in state.records("prediction", group)):
+        return False
+    for relative in after:
+        if before[relative] != after[relative]:
+            atomic_bytes(folder/"source_snapshot_utf8_fix"/relative, (ROOT/relative).read_bytes())
+    manifest["utf8_fix_sources"] = after
+    write_json(folder/"manifest.json", manifest)
+    return True
+
 def session(settings, *, experiment_name, force_new=False, check_only=False, router=None, baseline=None):
     invocation_start, invocation_at = perf_counter(), now()
     s,data,cases,dbs,bundles,suite=prepare(settings)
@@ -300,7 +327,7 @@ def session(settings, *, experiment_name, force_new=False, check_only=False, rou
         manifest=read_json(latest/"manifest.json") if latest else {}
         if latest and not manifest.get("completed") and not force_new:
             folder=latest
-            if manifest["signature"]!=sig:
+            if manifest["signature"]!=sig and not resume_utf8_fix(folder, manifest, sig):
                 raise ValueError(f"Unfinished experiment settings/inputs/code changed: {folder}. Restore original settings or explicitly use --new.")
             print("Resuming:",folder,flush=True)
         else:
@@ -309,7 +336,7 @@ def session(settings, *, experiment_name, force_new=False, check_only=False, rou
                       "completed":False,"signature":sig,
                       "git_commit":git_commit(),"planned_runs":planned}
             write_json(folder/"manifest.json",manifest)
-        state=RunState(folder,sig)
+        state=RunState(folder,manifest["signature"])
         own_router = router is None
         group=None
         try:
