@@ -10,12 +10,18 @@ from dotenv import load_dotenv
 load_dotenv(ROOT/".env")
 from aras_text2sql.runner import launch
 
-from pool_catalog import DEEPSEEK, QWEN, pool_catalog
+from pool_catalog import MATCHED_MODELS, MATCHED_POOLS, pool_catalog
 
 SPLIT = "dev"
-EVALUATION_POOLS = (
-    "icrl_qwen", "deterministic_qwen", "icrl_deepseek", "deterministic_deepseek",
+# Comment out any model you want to skip. Each enabled model uses its own pools.
+ENABLED_MODELS = (
+    "sharif-rayen-qwen3.6-27b",
+    "sharif-rayen-deepseek-v4-flash",
+    "sharif-rayen-gemma4-31b",
+    "sharif-rayen-qwen3.8-27b",
 )
+
+MODEL_LABELS = {model_id: label for label, model_id in MATCHED_MODELS.items()}
 POOL_CATALOG = pool_catalog(SPLIT)
 
 SETTINGS = {
@@ -23,9 +29,13 @@ SETTINGS = {
     "split": SPLIT,
     "limit": None,  # Entire Dev split.
     "sample_seed": 42,
-    "models": {"qwen": QWEN, "deepseek": DEEPSEEK},
+    "models": {MODEL_LABELS[model_id]: model_id for model_id in ENABLED_MODELS},
     "methods": ["01_zero_shot", "02_random", "03_jaccard", "04_skeleton", "05_hybrid", "06_adaptive"],
-    "pools": {name: POOL_CATALOG[name] for name in EVALUATION_POOLS},
+    "pools": {
+        name: POOL_CATALOG[name]
+        for name in MATCHED_POOLS
+        if POOL_CATALOG[name]["model"] in ENABLED_MODELS
+    },
     "match_pool_model": True,
     "k": 5,
     "temperature": 0.0,
