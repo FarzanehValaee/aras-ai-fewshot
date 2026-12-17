@@ -84,8 +84,8 @@ def prepare_pool(settings, output, name, *, router=None, check_only=False):
     if name not in POOL_KINDS:
         raise ValueError(name)
     data = SpiderDataset(ROOT/s["data_dir"], s["split"])
-    if data.split == "train":
-        raise ValueError("Prepare pools for dev or test, not train")
+    if data.split == "train" and name == "original":
+        raise ValueError("The original pool would exclude every training database")
     dbs = sorted({row["db_id"] for row in data.records})
     output = Path(output).resolve()
     identity = pool_input_identity(name, s, data, dbs)
@@ -158,17 +158,24 @@ def prepare_pool(settings, output, name, *, router=None, check_only=False):
                 router.close()
 
 
-def launch_preparation(settings, *, default_pools=None):
+def launch_preparation(settings, *, default_pools=None, catalog=None):
     parser = argparse.ArgumentParser(description="Prepare and freeze pools; no evaluation")
-    validate_specs(settings["pools"], ROOT)
     defaults = list(settings["pools"]) if default_pools is None else default_pools
     add_pool_options(parser, settings["pools"], defaults)
+    if catalog is not None:
+        parser.add_argument("--split", choices=("train", "dev", "test"), default=settings["split"])
     parser.add_argument("--check", action="store_true", help="Check data and existing pools without API calls")
     args = parser.parse_args()
+    if catalog is not None and args.split != settings["split"]:
+        settings = {**settings, "split": args.split, "pools": catalog(args.split)}
+    validate_specs(settings["pools"], ROOT)
+    selected = select_pools(settings["pools"], defaults, args)
+    if settings["split"] == "train" and not args.pool:
+        selected = {alias: spec for alias, spec in selected.items() if spec["kind"] != "original"}
     if settings["minimum_examples"]<1 or settings["icrl_examples_per_db"]<settings["minimum_examples"] or settings["icrl_examples_per_db"]<3 or settings["icrl_batch_size"]<1 or settings["icrl_iterations"]<0 or settings["icrl_max_batches_per_band"]<1:
         raise ValueError("Invalid ICRL generation settings")
     if not 1<=settings["question_batch_size"]<=10:
         raise ValueError("Invalid deterministic generation settings")
-    for alias, spec in select_pools(settings["pools"], defaults, args).items():
+    for alias, spec in selected.items():
         print(f"Preparing: {alias} | model={spec.get('model') or 'none'}", flush=True)
         prepare_pool(generator_settings(settings,spec), ROOT/spec["path"], spec["kind"], check_only=args.check)

@@ -40,6 +40,10 @@ def git_commit():
     except (OSError,subprocess.CalledProcessError):
         return None
 
+def needs_hardness(s):
+    return ADAPTIVE_METHOD in s["methods"] or s.get("record_hardness", False)
+
+
 def prepare(settings):
     s=dict(settings)
     if s.get("strategy_overrides"):
@@ -83,9 +87,10 @@ def prepare(settings):
             if not path.is_file():
                 raise FileNotFoundError(f"Run experiments/00_prepare_pools.py first: {path}")
             bundles[name] = validate_variant(path, spec, data, dbs, s["k"])
-    uses_spider_hardness = ADAPTIVE_METHOD in s["methods"]
+    if s.get("record_hardness") and "01_zero_shot" not in s["methods"]:
+        raise ValueError("Recording draft hardness requires 01_zero_shot")
     suite=check_suite(ROOT/s["suite_dir"],dbs) if s["evaluator"]=="both" else None
-    if suite or uses_spider_hardness:
+    if suite or needs_hardness(s):
         import importlib.util
         missing=[m for m in ("sqlparse","nltk","tqdm","func_timeout") if importlib.util.find_spec(m) is None]
         if missing: raise RuntimeError("Install Spider evaluator dependencies: pip install -e .[evaluation]; missing "+", ".join(missing))
@@ -107,7 +112,7 @@ def signature(s,data,cases,dbs,bundles,suite):
         inputs["distilled_databases"]={f"{db}/{p.name}":file_hash(p) for db in dbs
                                         for p in sorted((suite/"database"/db).glob("*.sqlite"))}
     hardness_scripts = {}
-    if ADAPTIVE_METHOD in s["methods"] and not suite:
+    if needs_hardness(s) and not suite:
         hardness_scripts["adaptive_hardness_scripts"] = {
             p.name: file_hash(p) for p in (ROOT/s["suite_dir"]).glob("*.py")
         }
@@ -218,6 +223,17 @@ def run_group(state,folder,s,data,cases,schemas,examples,suite,router,
                 inference = infer_question(state,router,s,case,schema,catalog,pool,
                                            label,model,method,repeat,seed,group,pool_name,
                                            baseline_drafts=baseline_drafts,spider_hardness=spider_hardness)
+                if s.get("record_hardness"):
+                    # Attach analysis labels only after inference, never to the prompt or selector.
+                    if method == "01_zero_shot":
+                        draft = inference["predicted_sql"]
+                        gold = data.records[case["row_index"]]["sql"]
+                        inference.update(draft_sql=draft, draft_hardness=spider_hardness(draft, catalog),
+                                         gold_hardness=spider_hardness(gold, catalog))
+                    else:
+                        baseline = read_done(state, "inference", group_name(label, "01_zero_shot", repeat), qid)
+                        for key in ("draft_sql", "draft_hardness", "gold_hardness"):
+                            inference[key] = baseline[key]
                 state.save("inference",group,qid,inference)
             score_start = perf_counter()
             score = local_score(data.database(db),case["gold_sql"],inference["predicted_sql"],
@@ -258,7 +274,7 @@ def session_timing(state, manifest, end):
 def session(settings, *, experiment_name, force_new=False, check_only=False, router=None, baseline=None):
     invocation_start, invocation_at = perf_counter(), now()
     s,data,cases,dbs,bundles,suite=prepare(settings)
-    spider_hardness = load_spider_hardness(suite or (ROOT/s["suite_dir"]).resolve()) if ADAPTIVE_METHOD in s["methods"] else None
+    spider_hardness = load_spider_hardness(suite or (ROOT/s["suite_dir"]).resolve()) if needs_hardness(s) else None
     planned=sum(1 for _ in experiment_groups(s))
     print(f"{experiment_name}: {len(cases)} questions, {len(dbs)} DBs, {planned} runs",flush=True)
     print("Models:",s["models"],"| Pools:",list(bundles),"| Evaluator:",s["evaluator"],flush=True)

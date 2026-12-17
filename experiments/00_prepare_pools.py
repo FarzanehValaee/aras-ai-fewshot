@@ -35,4 +35,4 @@ SETTINGS = {
 }
 
 if __name__ == "__main__":
-    launch_preparation(SETTINGS, default_pools=DEFAULT_POOLS)
+    launch_preparation(SETTINGS, default_pools=DEFAULT_POOLS, catalog=pool_catalog)

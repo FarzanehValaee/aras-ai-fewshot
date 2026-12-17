@@ -105,6 +105,9 @@ def load_spider_hardness(suite):
     evaluator = module.Evaluator()
 
     def classify(draft, catalog):
+        if isinstance(draft, dict):
+            # Spider provides the parsed reference SQL in each training record.
+            return evaluator.eval_hardness(draft)
         if not draft:
             return None
         schema = module.Schema({table.lower(): [col["name"].lower() for col in columns]
