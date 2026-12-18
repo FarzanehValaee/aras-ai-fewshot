@@ -15,6 +15,17 @@ from pool_catalog import MATCHED_MODELS, pool_catalog
 
 SPLIT = "train"
 POOL = "deterministic_qwen36"
+INVALID_INTERSECT = "ORDER BY clause should come after INTERSECT not before"
+EXCLUSIONS = {
+    "spider_1:train:assets_maintenance:3153": "no such table: Ref_Company_Types",
+    "spider_1:train:document_management:4513": INVALID_INTERSECT,
+    "spider_1:train:document_management:4514": INVALID_INTERSECT,
+}
+# Linux runner.py SHA-256 after -> before this Train-only exclusion patch.
+COMPATIBLE_RUNNER = {
+    "830696fa32841a401369a8e357acaed3b010048bf68501dbceeeb5751407d388":
+    "9afbad65f8994fdcd250c376831d6668c8c6e21faf200383791b1a0320031d1a",
+}
 SETTINGS = {
     "data_dir": "data/spider_1/spider_data",
     "split": SPLIT,
@@ -48,4 +59,5 @@ if __name__ == "__main__":
     if args.limit != SETTINGS["limit"]:
         name += f"__limit_{args.limit}"
     session({**SETTINGS, "limit": args.limit}, experiment_name=name,
-            check_only=args.check, force_new=args.new)
+            check_only=args.check, force_new=args.new, exclusions=EXCLUSIONS,
+            compatible_runner=COMPATIBLE_RUNNER if args.limit == 7000 else None)

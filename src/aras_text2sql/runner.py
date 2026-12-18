@@ -271,9 +271,15 @@ def session_timing(state, manifest, end):
         "active_seconds": state.active_seconds("session"),
     }
 
-def session(settings, *, experiment_name, force_new=False, check_only=False, router=None, baseline=None):
+def session(settings, *, experiment_name, force_new=False, check_only=False, router=None, baseline=None,
+            exclusions=None, compatible_runner=None):
     invocation_start, invocation_at = perf_counter(), now()
     s,data,cases,dbs,bundles,suite=prepare(settings)
+    original_cases = cases
+    excluded = [{**c, "reason": exclusions[c["question_id"]]} for c in cases
+                if exclusions and c["question_id"] in exclusions]
+    if excluded:
+        cases = [c for c in cases if c["question_id"] not in exclusions]
     spider_hardness = load_spider_hardness(suite or (ROOT/s["suite_dir"]).resolve()) if needs_hardness(s) else None
     planned=sum(1 for _ in experiment_groups(s))
     print(f"{experiment_name}: {len(cases)} questions, {len(dbs)} DBs, {planned} runs",flush=True)
@@ -317,7 +323,18 @@ def session(settings, *, experiment_name, force_new=False, check_only=False, rou
         if latest and not manifest.get("completed") and not force_new:
             folder=latest
             if manifest["signature"]!=sig:
-                raise ValueError(f"Unfinished experiment settings/inputs/code changed: {folder}. Restore original settings or explicitly use --new.")
+                # Only the verified pre-exclusion runner and original sample may resume.
+                runner_path = str(Path(__file__).resolve().relative_to(ROOT))
+                sources = sig["source_sha256"]
+                old_hash = (compatible_runner or {}).get(sources[runner_path])
+                previous = {**sig, "cases_sha256": fingerprint(original_cases),
+                            "source_sha256": {**sources, runner_path: old_hash}}
+                if not excluded or not old_hash or manifest["signature"] != previous:
+                    raise ValueError(f"Unfinished experiment settings/inputs/code changed: {folder}. Restore original settings or explicitly use --new.")
+                if RunState(folder, previous).groups("metrics"):
+                    raise ValueError("Cannot change the evaluation sample after a group has completed")
+                manifest.update(checkpoint_signature=previous, signature=sig)
+                write_json(folder/"manifest.json", manifest)
             print("Resuming:",folder,flush=True)
         else:
             folder=parent/new_run_id();folder.mkdir()
@@ -325,7 +342,7 @@ def session(settings, *, experiment_name, force_new=False, check_only=False, rou
                       "completed":False,"signature":sig,
                       "git_commit":git_commit(),"planned_runs":planned}
             write_json(folder/"manifest.json",manifest)
-        state=RunState(folder,sig)
+        state=RunState(folder,manifest.get("checkpoint_signature", sig))
         own_router = router is None
         group=None
         try:
@@ -333,10 +350,13 @@ def session(settings, *, experiment_name, force_new=False, check_only=False, rou
                 # Also repair a missing static export after a crash during initialization.
                 write_json(folder/"config.json",s)
                 write_json(folder/"evaluation_questions.json",cases)
+                if exclusions:
+                    write_json(folder/"excluded_questions.json",excluded)
                 for name, bundle in bundles.items():
                     write_json(folder/"pools"/f"{name}.json",bundle)
                 for relative in sig["source_sha256"]:
-                    dest=folder/"source_snapshot"/relative
+                    snapshot = "source_snapshot_resumed" if "checkpoint_signature" in manifest else "source_snapshot"
+                    dest=folder/snapshot/relative
                     if not dest.exists(): atomic_bytes(dest,(ROOT/relative).read_bytes())
                 examples = {name: items_to_examples(bundle["rows"]) if bundle["identity"]["kind"]=="original"
                             else {db:items_to_examples(bundle["pools"][db]["rows"]) for db in dbs}
