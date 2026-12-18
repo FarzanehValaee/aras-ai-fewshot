@@ -208,7 +208,8 @@ def infer_question(state, router, s, case, schema, catalog, pool, label, model, 
     }
 
 def run_group(state,folder,s,data,cases,schemas,examples,suite,router,
-              label,model,method,repeat,seed,group,began,pool_name,*,baseline_drafts=None,spider_hardness=None):
+              label,model,method,repeat,seed,group,began,pool_name,*,baseline_drafts=None,spider_hardness=None,
+              question_metrics=None):
     with state.track_time(group):
         print("Running:",group,flush=True)
         dest=folder/"runs"/group
@@ -238,6 +239,8 @@ def run_group(state,folder,s,data,cases,schemas,examples,suite,router,
             score_start = perf_counter()
             score = local_score(data.database(db),case["gold_sql"],inference["predicted_sql"],
                                 s["sql_timeout"],s.get("result_rows_limit",20))
+            if question_metrics is not None:
+                score.update(question_metrics(inference, score, schemas[db][1], spider_hardness))
             processing_seconds = inference["inference_seconds"] + (perf_counter()-score_start)
             row = {**inference, **score, "processing_seconds":processing_seconds, "at":now()}
             state.save("prediction",group,qid,row)
@@ -249,6 +252,10 @@ def run_group(state,folder,s,data,cases,schemas,examples,suite,router,
         metrics.update(pool_kind=pool_spec.get("kind"),pool_model=pool_spec.get("model"),pool_question_mode=pool_spec.get("question_mode"))
         if suite:
             metrics.update(official_score(dest/"official",rows,suite,s["evaluator_timeout"]))
+        if question_metrics is not None:
+            scored = [r["tsa"] for r in rows if r["tsa"] is not None]
+            metrics["test_suite_scored_questions"] = len(scored)
+            metrics["test_suite_accuracy"] = sum(scored)/len(scored) if scored else None
         metrics["actual_api_calls"]=sum(c["state"]=="done" for c in calls_for(state,group))
         metrics["failed_api_attempts"]=len(failed_calls(state,group))
         metrics["api_attempts"]=metrics["actual_api_calls"]+metrics["failed_api_attempts"]
@@ -272,7 +279,7 @@ def session_timing(state, manifest, end):
     }
 
 def session(settings, *, experiment_name, force_new=False, check_only=False, router=None, baseline=None,
-            exclusions=None, compatible_runner=None):
+            exclusions=None, compatible_runner=None, question_metrics=None):
     invocation_start, invocation_at = perf_counter(), now()
     s,data,cases,dbs,bundles,suite=prepare(settings)
     original_cases = cases
@@ -378,7 +385,8 @@ def session(settings, *, experiment_name, force_new=False, check_only=False, rou
                         state.save("run_info",group,"start",began)
                     metrics=run_group(state,folder,s,data,cases,schemas,examples,suite,router,
                                       label,model,method,repeat,seed,group,began,pool_name,
-                                      baseline_drafts=baseline_drafts,spider_hardness=spider_hardness)
+                                      baseline_drafts=baseline_drafts,spider_hardness=spider_hardness,
+                                      question_metrics=question_metrics)
                     summaries(state,folder,s)
                     print(f"  EX: {metrics['local_execution_accuracy']:.2%}",flush=True)
                     if suite:
