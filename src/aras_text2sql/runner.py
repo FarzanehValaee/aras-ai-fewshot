@@ -87,7 +87,7 @@ def prepare(settings):
             if not path.is_file():
                 raise FileNotFoundError(f"Run experiments/00_prepare_pools.py first: {path}")
             bundles[name] = validate_variant(path, spec, data, dbs, s["k"])
-    if s.get("record_hardness") and "01_zero_shot" not in s["methods"]:
+    if s.get("record_hardness") and "01_zero_shot" not in s["methods"] and s["methods"] != ["07_rrf"]:
         raise ValueError("Recording draft hardness requires 01_zero_shot")
     suite=check_suite(ROOT/s["suite_dir"],dbs) if s["evaluator"]=="both" else None
     if suite or needs_hardness(s):
@@ -159,6 +159,8 @@ def infer_question(state, router, s, case, schema, catalog, pool, label, model, 
             "model": model, "prompt": base_prompt, "temperature": s["temperature"], "max_tokens": s["max_tokens"],
         }.items()):
             draft_call, draft_group, reused, draft_baseline = prior, baseline_group, True, True
+        elif method == "07_rrf":
+            raise ValueError(f"Missing or incompatible saved draft: {baseline_group}/{qid}")
         else:
             draft_call, reused = get_call(state, router, s, draft_group, draft_key, model, base_prompt)
         draft = extract_sql(draft_call["answer"])
@@ -166,7 +168,7 @@ def infer_question(state, router, s, case, schema, catalog, pool, label, model, 
     retrieval_start = perf_counter()
     difficulty = spider_hardness(draft, catalog) if method == ADAPTIVE_METHOD and spider_hardness else None
     picked, meta = retrieve(method, question, pool, k=s["k"], seed=seed, draft=draft,
-                            catalog=catalog, spider_difficulty=difficulty)
+                            catalog=catalog, spider_difficulty=difficulty, rrf_c=s.get("rrf_c", 60))
     retrieval_seconds = perf_counter()-retrieval_start
     routed_method = meta.get("routed_method", method)
     use_draft_as_final = method == ADAPTIVE_METHOD and routed_method == "01_zero_shot"
@@ -196,7 +198,11 @@ def infer_question(state, router, s, case, schema, catalog, pool, label, model, 
         "draft_sql":draft, "draft_prompt":base_prompt if draft_call else None,
         "draft_raw_answer":draft_call["answer"] if draft_call else None,
         "draft_reused":reused, "draft_source_group":draft_group, "final_reused":final_cached, "predicted_sql":predicted, "raw_answer":final["answer"],
-        **({"draft_from_baseline": draft_baseline} if method==ADAPTIVE_METHOD else {}),
+        **({"draft_from_baseline": draft_baseline} if method in {ADAPTIVE_METHOD, "07_rrf"} else {}),
+        **({"draft_input_tokens": tokens([draft_call], "prompt_tokens"),
+            "draft_output_tokens": tokens([draft_call], "completion_tokens"),
+            "final_input_tokens": tokens([final], "prompt_tokens"),
+            "final_output_tokens": tokens([final], "completion_tokens")} if method == "07_rrf" else {}),
         "final_prompt":final_prompt, "fewshots":[{"id":e.id, "db_id":e.db_id,
             "question":e.question, "sql":e.sql} for e in picked],
         "retrieval":meta, "retrieval_seconds":retrieval_seconds,
@@ -226,8 +232,8 @@ def run_group(state,folder,s,data,cases,schemas,examples,suite,router,
                                            baseline_drafts=baseline_drafts,spider_hardness=spider_hardness)
                 if s.get("record_hardness"):
                     # Attach analysis labels only after inference, never to the prompt or selector.
-                    if method == "01_zero_shot":
-                        draft = inference["predicted_sql"]
+                    if method in {"01_zero_shot", "07_rrf"}:
+                        draft = inference["predicted_sql"] if method == "01_zero_shot" else inference["draft_sql"]
                         gold = data.records[case["row_index"]]["sql"]
                         inference.update(draft_sql=draft, draft_hardness=spider_hardness(draft, catalog),
                                          gold_hardness=spider_hardness(gold, catalog))
@@ -250,7 +256,7 @@ def run_group(state,folder,s,data,cases,schemas,examples,suite,router,
         metrics={**stats(rows),"model_label":label,"model":model,"method":method,"repeat":repeat,"pool":pool_name,
                  "seed":seed if method in {"02_random", ADAPTIVE_METHOD} else None,"started_at":began["started_at"]}
         metrics.update(pool_kind=pool_spec.get("kind"),pool_model=pool_spec.get("model"),pool_question_mode=pool_spec.get("question_mode"))
-        if suite:
+        if suite and not (method == "07_rrf" and question_metrics is not None):
             metrics.update(official_score(dest/"official",rows,suite,s["evaluator_timeout"]))
         if question_metrics is not None:
             scored = [r["tsa"] for r in rows if r["tsa"] is not None]
@@ -279,7 +285,7 @@ def session_timing(state, manifest, end):
     }
 
 def session(settings, *, experiment_name, force_new=False, check_only=False, router=None, baseline=None,
-            exclusions=None, compatible_runner=None, question_metrics=None):
+            exclusions=None, compatible_runner=None, question_metrics=None, draft_loader=None):
     invocation_start, invocation_at = perf_counter(), now()
     s,data,cases,dbs,bundles,suite=prepare(settings)
     original_cases = cases
@@ -318,6 +324,11 @@ def session(settings, *, experiment_name, force_new=False, check_only=False, rou
                                 baseline_drafts[group, row["key"]] = row
     else:
         baseline_drafts = None
+    if "07_rrf" in s["methods"]:
+        if draft_loader is None:
+            raise ValueError("07_rrf requires prevalidated zero-shot drafts")
+        baseline_drafts = draft_loader(s, data, cases, bundles)
+        s["drafts_sha256"] = fingerprint(sorted(baseline_drafts.items()))
     if check_only: return None
     parent=ROOT/"results"/experiment_name
     parent.mkdir(parents=True,exist_ok=True)

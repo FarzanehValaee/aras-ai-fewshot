@@ -2,7 +2,7 @@
 The method entry points. All share the same final SQL prompt.
 """
 
-from .retrieval import random_fewshot, jaccard_fewshot, skeleton_fewshot, hybrid_fewshot
+from .retrieval import random_fewshot, jaccard_fewshot, skeleton_fewshot, hybrid_fewshot, rrf_fewshot
 from .skeleton import EASY, MEDIUM, HARD, hard_markers, sql_skeleton
 
 ADAPTIVE_METHOD = "06_adaptive"
@@ -14,8 +14,9 @@ METHODS = {
     "04_skeleton": "skeleton",
     "05_hybrid": "hybrid",
     ADAPTIVE_METHOD: "adaptive_difficulty_router",
+    "07_rrf": "reciprocal_rank_fusion",
 }
-DRAFT_METHODS = {"04_skeleton", "05_hybrid", ADAPTIVE_METHOD}
+DRAFT_METHODS = {"04_skeleton", "05_hybrid", ADAPTIVE_METHOD, "07_rrf"}
 
 
 def zero_shot():
@@ -35,7 +36,7 @@ def adaptive_route(question, draft, spider_difficulty=None):
     return "03_jaccard", difficulty
 
 
-def retrieve(method, question, pool, *, k, seed, draft, catalog, spider_difficulty=None):
+def retrieve(method, question, pool, *, k, seed, draft, catalog, spider_difficulty=None, rrf_c=60):
     if method == ADAPTIVE_METHOD:
         routed, difficulty = adaptive_route(question, draft, spider_difficulty)
         picked, meta = retrieve(routed, question, pool, k=k, seed=seed, draft=draft, catalog=catalog)
@@ -53,6 +54,8 @@ def retrieve(method, question, pool, *, k, seed, draft, catalog, spider_difficul
         picked, meta = skeleton_fewshot(question, pool, k, draft, catalog)
     elif method == "05_hybrid":
         picked, meta = hybrid_fewshot(question, pool, k, draft)
+    elif method == "07_rrf":
+        picked, meta = rrf_fewshot(question, pool, k, draft, catalog, rrf_c)
     else:
         raise ValueError(f"Unknown method: {method}")
     return picked, {**meta, "strategy": METHODS[method], "requested_k": k,

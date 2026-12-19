@@ -1,5 +1,5 @@
 """
-The four few-shot selectors, with explicit inputs and returned diagnostics.
+Few-shot selectors with explicit inputs and returned diagnostics.
 """
 
 import random
@@ -124,6 +124,36 @@ def skeleton_fewshot(question, pool, k, draft_sql, catalog):
         "structural_primary_ids": [row.example.id for row in primary],
         "structural_backfill_ids": [row.example.id for row in backfill],
     }
+
+
+def rrf_fewshot(question, pool, k, draft_sql, catalog, c=60):
+    """Fuse complete Jaccard and method-04 lists. IDs break ties within a DB."""
+    if not isinstance(c, int) or c < 0:
+        raise ValueError("RRF c must be a nonnegative integer")
+    candidates = sorted(usable_examples(pool), key=lambda e: e.id)
+    if len({e.id for e in candidates}) != len(candidates) or len({e.db_id for e in candidates}) > 1:
+        raise ValueError("RRF requires unique example IDs from one database")
+    n = len(candidates)
+    q = {e.id: i for i, (_, e) in enumerate(lexical_rank(question, candidates), 1)}
+    structural, _ = skeleton_fewshot(question, candidates, n, draft_sql, catalog)
+    # Method 04 skips unparsable examples. Rank those last in stable ID order.
+    structural.extend(e for e in candidates if e.parsed_skeleton is None)
+    s = {e.id: i for i, e in enumerate(structural, 1)}
+    scores = {i: 1 / (c + q[i]) + 1 / (c + s[i]) for i in q}
+    picked, details, seen = [], [], set()
+    for ex in sorted(candidates, key=lambda e: (-scores[e.id], e.id)):
+        sql = " ".join(ex.sql.split()).rstrip(";").strip().casefold()
+        if sql in seen:
+            continue
+        seen.add(sql)
+        picked.append(ex)
+        details.append({"id": ex.id, "rank_q": q[ex.id], "rank_s": s[ex.id],
+                        "rrf_score": scores[ex.id]})
+        if len(picked) == k:
+            break
+    if len(picked) != k:
+        raise ValueError(f"RRF requires {k} distinct SQL examples, found {len(picked)}")
+    return picked, {"rrf_c": c, "num_candidates_scanned": n, "ranks": details}
 
 
 def hybrid_score(draft_norm, draft, example):

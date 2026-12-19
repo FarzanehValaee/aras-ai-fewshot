@@ -67,7 +67,10 @@ def stats(rows):
     def average(key):
         vals=[r[key] for r in rows if r.get(key) is not None]
         return statistics.mean(vals) if vals else None
-    return {"questions":n,"local_execution_accuracy":sum(r["local_correct"] for r in rows)/n,
+    extra = {}
+    if rows[0].get("method") == "07_rrf":
+        extra = {"mean_" + key: average(key) for key in RRF_COST_FIELDS}
+    return {**extra,"questions":n,"local_execution_accuracy":sum(r["local_correct"] for r in rows)/n,
             "executed_rate":sum(r["status"]=="executed" for r in rows)/n,
             "avg_actual_k":average("actual_k"),"mean_latency_seconds":average("logical_latency_seconds"),
             "mean_input_tokens":average("input_tokens"),"mean_output_tokens":average("output_tokens"),
@@ -109,6 +112,10 @@ def export_auxiliary_calls(state, folder):
             export_call_logs(state, folder, group)
 
 
+RRF_COST_FIELDS = ("retrieval_seconds", "draft_sql_generation_seconds", "final_sql_generation_seconds",
+                   "draft_input_tokens", "draft_output_tokens", "final_input_tokens", "final_output_tokens")
+
+
 def summaries(state,folder,s):
     runs=[]
     groups = list(experiment_groups(s))
@@ -124,7 +131,8 @@ def summaries(state,folder,s):
            "planned_runs":s["repeats"],"k":0 if method=="01_zero_shot" else s["k"]}
         pool_spec = s["pools"].get(pool, {})
         a.update(pool_kind=pool_spec.get("kind"),pool_model=pool_spec.get("model"),pool_question_mode=pool_spec.get("question_mode"))
-        for key in ("local_execution_accuracy","test_suite_accuracy",
+        extra = tuple("mean_" + key for key in RRF_COST_FIELDS) if method == "07_rrf" else ()
+        for key in (*extra, "local_execution_accuracy","test_suite_accuracy",
                     "test_suite_easy_accuracy","test_suite_medium_accuracy","test_suite_hard_accuracy","test_suite_extra_accuracy",
                     "executed_rate","avg_actual_k",
                     "mean_latency_seconds","mean_input_tokens","mean_output_tokens","mean_llm_calls",
