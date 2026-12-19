@@ -5,13 +5,14 @@ from collections import Counter, defaultdict
 from itertools import combinations
 from statistics import mean, stdev
 
-from config import DAR, METHODS, ROUTES
+from config import DAR, METHODS, ROUTES, ZERO
 from aras_text2sql.artifacts import write_json
 from aras_text2sql.reporting import csv_file
 
 TOKENS = ("draft_input_tokens", "draft_output_tokens", "final_input_tokens", "final_output_tokens",
-          "logical_tokens", "actual_tokens")
-TIMES = ("retrieval_seconds", "draft_generation_seconds", "final_generation_seconds",
+          "logical_tokens", "actual_tokens", "logical_input_tokens", "logical_output_tokens",
+          "actual_input_tokens", "actual_output_tokens")
+TIMES = ("retrieval_seconds", "inference_seconds", "draft_generation_seconds", "final_generation_seconds",
          "routing_seconds", "logical_latency_seconds", "actual_processing_seconds",
          "predicted_sql_execution_seconds", "tsa_seconds")
 MEASURES = ("ex", "tsa", "execution_success", "logical_llm_calls", *TOKENS, *TIMES)
@@ -45,9 +46,11 @@ def aggregate(runs, fields):
 
 
 def export(folder, records):
-    groups, pairs = defaultdict(list), defaultdict(dict)
+    groups, pairs = defaultdict(list), defaultdict(lambda: defaultdict(dict))
+    dims = ["model", "pool", "pool_kind"]
     errors, routes, confusion = [], Counter(), Counter()
-    keys = (*MEASURES, "gold_difficulty", "effective_draft_difficulty", "actual_api_calls", "retry_count")
+    keys = (*MEASURES, "gold_difficulty", "effective_draft_difficulty", "actual_api_calls", "retry_count",
+            "draft_parse_ok", "heuristic_fallback", "selected_method")
     with (folder / "predictions.jsonl").open("w", encoding="utf-8") as js, \
          (folder / "predictions.csv").open("w", encoding="utf-8-sig", newline="") as out:
         writer = None
@@ -60,13 +63,14 @@ def export(folder, records):
                              for k, v in row.items()})
             rep, method, qid = row["repeat"], row["method"], row["question_id"]
             compact = {k: row[k] for k in keys}
-            groups[rep, method].append(compact)
-            pairs[rep, qid][method] = compact
+            key = tuple(row[k] for k in dims) + (rep,)
+            groups[key, method].append(compact)
+            pairs[key][qid][method] = compact
             if method == DAR:
-                routes[rep, row["selected_method"]] += 1
-                confusion[rep, row["gold_difficulty"], row["effective_draft_difficulty"]] += 1
+                routes[key, row["selected_method"]] += 1
+                confusion[key, row["gold_difficulty"], row["effective_draft_difficulty"]] += 1
             if not row["execution_success"] or row["retry_count"]:
-                errors.append({k: row[k] for k in ("repeat", "question_id", "db_id", "method", "status",
+                errors.append({k: row[k] for k in ("model", "pool", "repeat", "question_id", "db_id", "method", "status",
                                                     "error", "retry_count", "api_errors", "predicted_sql")})
 
     def save(name, table):
@@ -76,44 +80,98 @@ def export(folder, records):
             csv_file(folder / (name + ".csv"), rows)
         else:
             (folder / (name + ".csv")).write_text(
-                "repeat,question_id,db_id,method,status,error,retry_count,api_errors,predicted_sql\n",
+                "model,pool,repeat,question_id,db_id,method,status,error,retry_count,api_errors,predicted_sql\n",
                 encoding="utf-8-sig")
 
-    runs = [dict(method=m, label=METHODS[m], repeat=i, **metrics(rows))
-            for (i, m), rows in groups.items()]
+    def labels(key):
+        return dict(zip([*dims, "repeat"], key))
+
+    runs = [dict(**labels(key), method=m, label=METHODS[m], **metrics(rows))
+            for (key, m), rows in groups.items()]
     save("summary_runs", runs)
-    summary = list(aggregate(runs, ["method", "label"]))
+    fields = [*dims, "method", "label"]
+    summary = list(aggregate(runs, fields))
     save("summary", summary)
-    for name, fields in [("token_summary", TOKENS + ("logical_llm_calls", "actual_api_calls", "retry_count")),
-                         ("latency_summary", TIMES)]:
-        save(name, ({k: v for k, v in row.items() if k in ("method", "label", "repeats")
-                     or k.removesuffix("_mean").removesuffix("_sd") in fields} for row in summary))
+    for name, measures in [("token_summary", TOKENS + ("logical_llm_calls", "actual_api_calls", "retry_count")),
+                           ("latency_summary", TIMES)]:
+        save(name, ({k: v for k, v in row.items() if k in fields or k == "repeats"
+                     or k.removesuffix("_mean").removesuffix("_sd") in measures} for row in summary))
+
+    # Average configurations within each repeat first, keeping the repeat as the unit of variation.
+    for name, axes in (("overall", []), ("per_model", ["model"]), ("per_pool", ["pool_kind"])):
+        buckets = defaultdict(list)
+        columns = axes + ["method", "label"]
+        for r in runs:
+            buckets[tuple(r[k] for k in columns + ["repeat"])].append(r)
+        table = []
+        for key, items in buckets.items():
+            entry = dict(zip(columns + ["repeat"], key))
+            entry.update({k: average(r[k] for r in items) for k in MEASURES})
+            entry["actual_api_calls"] = sum(r["actual_api_calls"] for r in items)
+            table.append(entry)
+        save(name + "_comparison", aggregate(table, columns))
+
     for name, field in (("by_gold_difficulty", "gold_difficulty"),
                         ("by_effective_difficulty", "effective_draft_difficulty")):
         table = []
-        for (i, m), rows in groups.items():
+        for (key, m), rows in groups.items():
             for band in ROUTES:
                 subset = [r for r in rows if r[field] == band]
-                table.append(dict(method=m, repeat=i, difficulty=band, **metrics(subset)))
+                table.append(dict(**labels(key), method=m, difficulty=band, **metrics(subset)))
         save(name, table)
-        save(name + "_summary", aggregate(table, ["method", "difficulty"]))
-    repeats = sorted({i for i, _ in groups})
-    save("routing_distribution", (dict(repeat=i, difficulty=b, selected_method=m,
-                                       count=routes[i, m], fraction=routes[i, m] / len(groups[i, DAR]))
-                                  for i in repeats for b, m in ROUTES.items()))
-    save("difficulty_confusion_matrix", (dict(repeat=i, gold=g, effective=d, count=confusion[i, g, d])
-                                         for i in repeats for g in ROUTES for d in ROUTES))
+        save(name + "_summary", aggregate(table, [*dims, "method", "difficulty"]))
+    disagreements, parsing, exits = [], [], []
+    for (key, method), rows in groups.items():
+        valid = [r for r in rows if r["tsa"] is not None]
+        diff = sum(r["ex"] != r["tsa"] for r in valid)
+        disagreements.append(dict(**labels(key), method=method, compared=len(valid), disagreements=diff,
+                                  rate=diff / len(valid) if valid else None))
+        if method == ZERO:
+            parsing.append(dict(**labels(key), questions=len(rows), success_rate=mean(r["draft_parse_ok"] for r in rows),
+                                fallback_rate=mean(r["heuristic_fallback"] for r in rows)))
+        if method == DAR:
+            exits.append(dict(**labels(key), questions=len(rows), early_exits=routes[key, ZERO],
+                              rate=routes[key, ZERO] / len(rows)))
+    save("ex_vs_ts_disagreement", disagreements)
+    save("parser_rates", parsing)
+    save("early_exit_rate", exits)
+    keys = [key for key, m in groups if m == DAR]
+    save("routing_distribution", (dict(**labels(key), difficulty=b, selected_method=m,
+                                       count=routes[key, m], fraction=routes[key, m] / len(groups[key, DAR]))
+                                  for key in keys for b, m in ROUTES.items()))
+    save("difficulty_confusion_matrix", (dict(**labels(key), gold=g, effective=d, count=confusion[key, g, d])
+                                         for key in keys for g in ROUTES for d in ROUTES))
     save("execution_errors", errors)
-    comparisons = []
-    for i in repeats:
-        matched = [p for (rep, _), p in pairs.items() if rep == i]
-        if any(set(p) != set(METHODS) for p in matched):
-            raise ValueError("Incomplete paired predictions")
+    comparisons, paired = [], []
+    for key in keys:
+        model, pool, kind, rep = key
+        zeros = pairs[model, "none", "none", rep]
+        if zeros.keys() != pairs[key].keys():
+            raise ValueError("Mismatched paired question IDs")
+        for qid, batch in pairs[key].items():
+            batch[ZERO] = zeros[qid][ZERO]
+            if set(batch) != set(METHODS):
+                raise ValueError("Incomplete paired predictions")
+            paired.append(dict(**labels(key), question_id=qid, gold_difficulty=batch[ZERO]["gold_difficulty"],
+                               effective_difficulty=batch[ZERO]["effective_draft_difficulty"],
+                               **{f"{m}_{metric}": batch[m][metric] for m in METHODS for metric in ("ex", "tsa")}))
         for a, b in combinations(METHODS, 2):
             for metric in ("ex", "tsa"):
-                delta = [p[b][metric] - p[a][metric] for p in matched
+                delta = [p[b][metric] - p[a][metric] for p in pairs[key].values()
                          if p[b][metric] is not None and p[a][metric] is not None]
-                comparisons.append(dict(repeat=i, method_a=a, method_b=b, metric=metric,
+                comparisons.append(dict(**labels(key), method_a=a, method_b=b, metric=metric,
                                         questions=len(delta), b_wins=delta.count(1), a_wins=delta.count(-1),
                                         ties=delta.count(0), delta_b_minus_a=average(delta)))
+    save("paired_questions", paired)
     save("paired_comparison", comparisons)
+    def total(field):
+        values = [r[field] for rows in groups.values() for r in rows]
+        return None if None in values else sum(values)
+
+    len_items = sum(map(len, groups.values()))
+    successful = len_items - sum(len(groups[key, DAR]) for key in keys)
+    failed = total("retry_count")
+    save("cost_totals", [dict(predictions=len_items, successful_calls=successful,
+                              failed_attempts=failed, actual_api_calls=successful + failed,
+                              logical_calls=sum(r["logical_llm_calls"] for rows in groups.values() for r in rows),
+                              **{k: total(k) for k in TOKENS})])

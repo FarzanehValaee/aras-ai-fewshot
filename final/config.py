@@ -13,7 +13,9 @@ load_dotenv(ROOT / ".env")
 from pool_catalog import MATCHED_MODELS, pool_catalog
 
 OUTPUT = ROOT / "results_final/01_full_run"
-DEFAULTS = dict(model="qwen36", pool="icrl", pool_model=None, split="dev",
+MODEL_ORDER = ["qwen36", "qwen38", "deepseek", "gemma4"]
+POOL_ORDER = ["deterministic", "icrl"]
+DEFAULTS = dict(models=MODEL_ORDER, pools=POOL_ORDER, pool_model=None, split="dev",
                 repeats=3, seeds=[42, 123, 456], limit=None)
 FIXED = dict(dataset="Spider 1.0", data_dir="data/spider_1/spider_data",
              suite_dir="data/evaluators/spider_test_suite", evaluator="EX + official TSA",
@@ -23,11 +25,11 @@ FIXED = dict(dataset="Spider 1.0", data_dir="data/spider_1/spider_data",
              connect_timeout=float(os.getenv("REQUEST_CONNECT_TIMEOUT", "5")))
 METHODS = {
     "01_zero_shot": "Zero-Shot",
-    "02_random": "Random",
-    "03_jaccard": "Question Similarity (Q)",
-    "04_skeleton": "SQL Skeleton Similarity (S)",
+    "02_random": "Random Few-Shot",
+    "03_jaccard": "Jaccard",
+    "04_skeleton": "Skeleton",
     "05_joint_qs": "Joint Q+S",
-    "06_dar": "Difficulty-Aware Routing (DAR)",
+    "06_dar": "Difficulty-Aware Routing",
 }
 ZERO, RANDOM, JACCARD, SKELETON, JOINT, DAR = METHODS
 ROUTES = {"easy": ZERO, "medium": SKELETON, "hard": JOINT, "extra": JACCARD}
@@ -40,8 +42,8 @@ EXCLUDE = {
 
 def arguments(argv=None):
     p = argparse.ArgumentParser(description="Spider paper run with five generators and offline DAR")
-    p.add_argument("--model", choices=MATCHED_MODELS)
-    p.add_argument("--pool", choices=("icrl", "deterministic"))
+    p.add_argument("--model", "--models", dest="models", nargs="+", choices=MODEL_ORDER)
+    p.add_argument("--pool", "--pools", dest="pools", nargs="+", choices=POOL_ORDER)
     p.add_argument("--pool-model", choices=MATCHED_MODELS)
     p.add_argument("--split", choices=("train", "dev", "test"))
     p.add_argument("--repeats", type=int)
@@ -65,7 +67,17 @@ def settings(args, previous=None):
     if n < 1 or len(set(seeds)) != n or (args.seeds and len(args.seeds) != n):
         raise ValueError("Provide one distinct --seeds value per repeat")
     opts["seeds"] = seeds
-    opts["pool_model"] = opts["pool_model"] or opts["model"]
-    alias = opts["pool"] + "_" + opts["pool_model"]
-    return dict(**FIXED, **opts, model_id=MATCHED_MODELS[opts["model"]], pool_alias=alias,
-                pool_spec=pool_catalog(opts["split"])[alias], methods=METHODS, routes=ROUTES)
+    for key, order in (("models", MODEL_ORDER), ("pools", POOL_ORDER)):
+        if len(set(opts[key])) != len(opts[key]):
+            raise ValueError(f"Duplicate {key}")
+        opts[key] = [label for label in order if label in opts[key]]
+    if opts["pool_model"] and len(opts["models"]) != 1:
+        raise ValueError("--pool-model requires one explicit model")
+    catalog = pool_catalog(opts["split"])
+    plans = []
+    for model in opts["models"]:
+        for kind in opts["pools"]:
+            alias = kind + "_" + (opts["pool_model"] or model)
+            plans.append(dict(model=model, model_id=MATCHED_MODELS[model], pool_kind=kind,
+                              pool_alias=alias, pool_spec=catalog[alias]))
+    return dict(**FIXED, **opts, plans=plans, methods=METHODS, routes=ROUTES)
