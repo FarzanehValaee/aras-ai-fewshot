@@ -1,5 +1,24 @@
 # Spider paper experiment
 
+## Offline statistical analysis
+
+Use Python 3.12 with NumPy and SciPy in the project environment. From the repository root run
+
+```bash
+python final/02_statistical_analysis.py --source-run 20261219T144030Z_dc7fdbbd --check
+python final/02_statistical_analysis.py --source-run 20261219T144030Z_dc7fdbbd --iterations 20000 --seed 42 --confidence 0.95
+```
+
+The source can also be a directory. Check mode validates the seven saved inputs and runs synthetic tests without creating reports. Each full invocation writes a fresh directory under `results_final/02_statistical_analysis/`. No SQL, model or pool generation is involved. Load booktabs in IEEEtran and include the generated table* files with LaTeX input. The primary table overlaps the two detailed tables.
+
+All effects are A minus B in percentage points. For pool comparisons A is Deterministic and B is ICRL. For within-pool comparisons A is the higher method number. Accuracy averages repeats. Sample SD uses the three repeat accuracies (each averaged over models for the aggregate). Wins, losses and ties compare each question's mean correctness, with discordance defined by unequal means. The shared Zero-Shot reference is checked and reused separately for each pool contrast.
+
+Primary inference uses aggregate official TS with a paired database bootstrap. Each question contributes its mean paired difference across three repeats and four fixed models. Draw 20 databases with replacement and divide the sum of their question differences by their total question count, including multiplicity. This targets question-weighted performance. Only 20 clusters are available, so uncertainty estimates can be unstable and large databases influential. Results are conditional on these models and seeds. The secondary question bootstrap draws 1,034 question IDs with replacement. All contrasts share draws within a bootstrap. Both use linear percentile intervals and the two-sided null-centered p = (1 + count of absolute centered replicates at least as large as the absolute observed effect)/(B + 1), with 1e-10 pp tolerance for ties. Intervals are pointwise, not simultaneous.
+
+Holm at 0.05 applies separately to the 10 aggregate TS DAR contrasts across both pools and the five aggregate TS pool contrasts. The other 20 within-pool comparisons form a supplementary family. Repeat this partition separately for EX, each model, each test type and each individual repeat for repeat-level McNemar. These secondary results are exploratory. Each family ID and size is exported. Significance uses adjusted p-values. The contrast-specific tables use the database bootstrap. The significance summary includes all tests.
+
+McNemar uses 1,034 paired binary outcomes per model, either majority correctness (at least two correct repeats) or one repeat. In n01 A fails and B succeeds. The exact two-sided binomial test conditions on n01+n10 and returns p=1 for zero discordance. Majority accuracy differs from mean accuracy. Question-level tests ignore within-database dependence. No pooled McNemar is computed.
+
 Run from the repository root with Python 3.12+, the existing virtual environment, the Spider files under `data/spider_1/spider_data`, the official evaluator under `data/evaluators/spider_test_suite`, its Python dependencies and NLTK punkt_tab. The real run uses the project's router environment variables. Keep credentials in the ignored environment file. Do not copy credentials into source or CLI arguments.
 
 ## Commands
