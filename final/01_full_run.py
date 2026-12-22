@@ -35,7 +35,7 @@ class FinalClient(RouterClient):
         return {key: response[key] for key in ("answer", "usage", "duration_seconds", "finish_reason")}
 
 
-def route(draft, question, catalog, classify):
+def route(draft, question, catalog, classify, routes=ROUTES):
     start = perf_counter()
     parsed = classify(draft, catalog)
     band, source = parsed, "spider"
@@ -45,7 +45,7 @@ def route(draft, question, catalog, classify):
             band, source = skeleton.band4, "skeleton"
         else:
             band, source = ("hard" if hard_markers(question) else "medium"), "question"
-    selected = ROUTES[band]
+    selected = routes.get(band)
     return dict(draft_difficulty=parsed, effective_draft_difficulty=band,
                 draft_parse_ok=parsed is not None, heuristic_fallback=parsed is None,
                 difficulty_source=source, dar_method=selected, decision_seconds=perf_counter() - start)
@@ -110,6 +110,8 @@ def identity(s, data, cases, covered):
     suite = ROOT / s["suite_dir"]
     files = [*Path(__file__).resolve().parent.glob("*.py"), *(ROOT/"src/aras_text2sql").glob("*.py"),
              ROOT/"experiments/pool_catalog.py", *suite.glob("*.py")]
+    if "entry_script" in s:
+        files.append(ROOT / s["entry_script"])
     sources = {p.relative_to(ROOT).as_posix(): file_hash(p) for p in files}
     return dict(settings=s, prompt_version=PROMPT_VERSION, source_sha256=sources,
                 python=sys.version.split()[0], sqlite=sqlite3.sqlite_version,
@@ -187,7 +189,7 @@ def process(s, group, inputs, case, rep, seed, method, state, router, rows, erro
         prediction = extract_sql(call["answer"])
         latency = perf_counter() - start + (call["duration_seconds"] if cached else 0)
         if method == ZERO:
-            decision = route(prediction, case["question"], catalog, classify)
+            decision = route(prediction, case["question"], catalog, classify, s["routes"])
         else:
             decision = {key: rows[ZERO][key] for key in ("draft_difficulty", "effective_draft_difficulty",
                         "draft_parse_ok", "heuristic_fallback", "difficulty_source", "dar_method", "decision_seconds")}
@@ -216,8 +218,8 @@ def process(s, group, inputs, case, rep, seed, method, state, router, rows, erro
 def counts(s, questions):
     base = len(s["models"]) * s["repeats"]
     paired = len(s["plans"]) * s["repeats"]
-    configs = base + paired * (len(METHODS) - 1)
-    return configs, configs * questions, (configs - paired) * questions
+    configs = base + paired * (len(s["methods"]) - 1)
+    return configs, configs * questions, (configs - paired * int(DAR in s["methods"])) * questions
 
 
 def execute(s, inputs, folder, state, router):
@@ -247,7 +249,7 @@ def execute(s, inputs, folder, state, router):
                 zero = generate(plans[0], ZERO, {}, case, rep, seed)
                 for plan in plans:
                     rows = {ZERO: zero}
-                    for method in METHODS:
+                    for method in s["methods"]:
                         if method != ZERO:
                             rows[method] = generate(plan, method, rows, case, rep, seed)
                     if i == 1 or i % 10 == 0 or i == len(cases):
@@ -262,10 +264,10 @@ def execute(s, inputs, folder, state, router):
             raise RuntimeError("Unexpected prediction count")
         print("Exporting reports...", flush=True)
         cursor = db.execute("SELECT payload FROM jobs WHERE stage='prediction' AND status='done' ORDER BY rowid")
-        export(folder, (json.loads(row[0]) for row in cursor))
+        export(folder, (json.loads(row[0]) for row in cursor), methods=s["methods"])
 
 
-def main(argv=None, *, output=OUTPUT, router=None):
+def main(argv=None, *, output=OUTPUT, router=None, profile=None):
     args = arguments(argv)
     previous = None
     if args.resume:
@@ -278,8 +280,12 @@ def main(argv=None, *, output=OUTPUT, router=None):
         if not (folder / "state.sqlite3").is_file():
             raise FileNotFoundError(f"Cannot resume without the original checkpoint: {folder}")
     s = settings(args, previous["signature"]["settings"] if previous else None)
+    if profile:
+        s = profile(s)
     inputs = prepare(s)
     data, cases, excluded, _, _, covered, _, _ = inputs
+    if profile and len(cases) != s["limit"]:
+        raise ValueError("Calibration sample contains excluded references")
     configs, predictions, total = counts(s, len(cases))
     print(f"Seeds {s['seeds']} | {configs} configurations | {predictions} predictions | "
           f"{total} planned model requests", flush=True)

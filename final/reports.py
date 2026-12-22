@@ -45,7 +45,7 @@ def aggregate(runs, fields):
         yield out
 
 
-def export(folder, records):
+def export(folder, records, *, methods=METHODS):
     groups, pairs = defaultdict(list), defaultdict(lambda: defaultdict(dict))
     dims = ["model", "pool", "pool_kind"]
     errors, routes, confusion = [], Counter(), Counter()
@@ -68,6 +68,7 @@ def export(folder, records):
             pairs[key][qid][method] = compact
             if method == DAR:
                 routes[key, row["selected_method"]] += 1
+            if method == DAR or (DAR not in methods and method == ZERO):
                 confusion[key, row["gold_difficulty"], row["effective_draft_difficulty"]] += 1
             if not row["execution_success"] or row["retry_count"]:
                 errors.append({k: row[k] for k in ("model", "pool", "repeat", "question_id", "db_id", "method", "status",
@@ -134,13 +135,15 @@ def export(folder, records):
                               rate=routes[key, ZERO] / len(rows)))
     save("ex_vs_ts_disagreement", disagreements)
     save("parser_rates", parsing)
-    save("early_exit_rate", exits)
-    keys = [key for key, m in groups if m == DAR]
-    save("routing_distribution", (dict(**labels(key), difficulty=b, selected_method=m,
-                                       count=routes[key, m], fraction=routes[key, m] / len(groups[key, DAR]))
-                                  for key in keys for b, m in ROUTES.items()))
+    keys = [key for key in pairs if key[1] != "none"]
+    if DAR in methods:
+        save("early_exit_rate", exits)
+        save("routing_distribution", (dict(**labels(key), difficulty=b, selected_method=m,
+                                           count=routes[key, m], fraction=routes[key, m] / len(groups[key, DAR]))
+                                      for key in keys for b, m in ROUTES.items()))
+    confusion_keys = keys if DAR in methods else [key for key in pairs if key[1] == "none"]
     save("difficulty_confusion_matrix", (dict(**labels(key), gold=g, effective=d, count=confusion[key, g, d])
-                                         for key in keys for g in ROUTES for d in ROUTES))
+                                         for key in confusion_keys for g in ROUTES for d in ROUTES))
     save("execution_errors", errors)
     comparisons, paired = [], []
     for key in keys:
@@ -150,12 +153,12 @@ def export(folder, records):
             raise ValueError("Mismatched paired question IDs")
         for qid, batch in pairs[key].items():
             batch[ZERO] = zeros[qid][ZERO]
-            if set(batch) != set(METHODS):
+            if set(batch) != set(methods):
                 raise ValueError("Incomplete paired predictions")
             paired.append(dict(**labels(key), question_id=qid, gold_difficulty=batch[ZERO]["gold_difficulty"],
                                effective_difficulty=batch[ZERO]["effective_draft_difficulty"],
-                               **{f"{m}_{metric}": batch[m][metric] for m in METHODS for metric in ("ex", "tsa")}))
-        for a, b in combinations(METHODS, 2):
+                               **{f"{m}_{metric}": batch[m][metric] for m in methods for metric in ("ex", "tsa")}))
+        for a, b in combinations(methods, 2):
             for metric in ("ex", "tsa"):
                 delta = [p[b][metric] - p[a][metric] for p in pairs[key].values()
                          if p[b][metric] is not None and p[a][metric] is not None]
@@ -169,7 +172,7 @@ def export(folder, records):
         return None if None in values else sum(values)
 
     len_items = sum(map(len, groups.values()))
-    successful = len_items - sum(len(groups[key, DAR]) for key in keys)
+    successful = len_items - sum(len(rows) for (_, method), rows in groups.items() if method == DAR)
     failed = total("retry_count")
     save("cost_totals", [dict(predictions=len_items, successful_calls=successful,
                               failed_attempts=failed, actual_api_calls=successful + failed,

@@ -37,3 +37,4 @@ Thumbs.db
 
 # Local synthetic pool checkpoints
 /pools/*_checkpoint/
+/result_calibration/
