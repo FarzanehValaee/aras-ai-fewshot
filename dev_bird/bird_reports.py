@@ -8,10 +8,13 @@ from aras_text2sql.reporting import csv_file
 
 
 def export(folder, records, *, methods):
-    groups = defaultdict(list)
+    groups, evaluation_errors = defaultdict(list), []
 
     def stream():
         for row in records:
+            if row["error"]:
+                evaluation_errors.append({k: row[k] for k in ("model", "pool", "method", "question_id",
+                                                               "db_id", "error", "execution_success")})
             key = row["model"], row["pool"], row["pool_kind"], row["repeat"], row["method"]
             groups[key].append({k: row[k] for k in (*reports.MEASURES, "retry_count", "actual_api_calls",
                                                      "gold_difficulty", "effective_draft_difficulty")})
@@ -24,6 +27,7 @@ def export(folder, records, *, methods):
         write_json(folder / (name + ".json"), rows)
         csv_file(folder / (name + ".csv"), rows)
 
+    save("bird_evaluation_errors", evaluation_errors)
     dims = ["model", "pool", "pool_kind"]
     gold, matrix = [], []
     for key, rows in groups.items():

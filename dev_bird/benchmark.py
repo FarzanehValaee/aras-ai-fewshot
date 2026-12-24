@@ -77,7 +77,8 @@ def audit(inputs):
                 print(db, "schema differences", sorted(real ^ declared)[:10])
             for c in batch:
                 start = perf_counter()
-                conn.set_progress_handler(lambda: perf_counter() - start > 120, 10000)
+                # Health check only. Slow but valid references must not be excluded.
+                conn.set_progress_handler(lambda: perf_counter() - start > 900, 10000)
                 try:
                     conn.execute(c["gold_sql"]).fetchall()
                 except sqlite3.Error as exc:
@@ -108,6 +109,8 @@ def evaluate(s, case, prediction, inputs):
                 raise sqlite3.OperationalError("Empty prediction")
             ex = official.execute_sql(prediction, case["gold_sql"], str(path))
             success = True
+            if perf_counter() - start > s["sql_timeout"]:
+                ex, error = 0, "Official comparison exceeded time limit"
         except (sqlite3.Error, ValueError, OverflowError) as exc:
             success = len(timings) >= 2
             error = ("reference: " if success else "prediction: ") + str(exc)
