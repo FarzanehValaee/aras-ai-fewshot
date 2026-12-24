@@ -12,7 +12,7 @@ from aras_text2sql.dataset import SpiderDataset
 from aras_text2sql.examples import items_to_examples
 
 DATA = "data/bird/dev_20240627"
-MODELS = ["qwen36", "gemma4"]
+MODELS = ["qwen36", "qwen38", "deepseek", "gemma4"]
 SPECS = {alias: dict(spec, path=f"pools/bird_dev_{alias}.json")
          for alias, spec in cfg.pool_catalog().items()
          if alias in {"deterministic_" + m for m in MODELS}}

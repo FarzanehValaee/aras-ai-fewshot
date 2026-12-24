@@ -13,8 +13,7 @@ def settings(args, previous=None):
     opts = cfg.arguments(["--models", *MODELS, "--pool", "deterministic", "--repeats", "1", "--seeds", "42"])
     opts.limit = args.limit if args.limit is not None else (previous or {}).get("limit")
     s = cfg.settings(opts)
-    s.update(dataset="BIRD 1.0", data_dir=DATA, evaluator="Official BIRD EX", evaluator_sha256=SHA,
-             methods={m: label for m, label in cfg.METHODS.items() if m != cfg.RANDOM})
+    s.update(dataset="BIRD 1.0", data_dir=DATA, evaluator="Official BIRD EX", evaluator_sha256=SHA)
     for plan in s["plans"]:
         plan["pool_spec"] = SPECS[plan["pool_alias"]]
     return s

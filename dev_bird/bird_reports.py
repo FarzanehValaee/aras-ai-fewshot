@@ -42,21 +42,31 @@ def export(folder, records, *, methods):
     save("by_gold_difficulty_summary", reports.aggregate(gold, dims + ["method", "difficulty"]))
     save("difficulty_confusion_matrix", matrix)
 
-    details, totals = [], []
-    baselines = [cfg.JACCARD, cfg.SKELETON, cfg.JOINT]
+    details, totals, by_gold = [], [], []
+    baselines = [cfg.RANDOM, cfg.JACCARD, cfg.SKELETON, cfg.JOINT]
+
+    def summarize(model, pool, rows):
+        exits = [p for p in rows if p["effective_difficulty"] == "easy"]
+        wrong = [p for p in exits if not p[cfg.ZERO + "_ex"]]
+        return dict(model=model, pool=pool, questions=len(rows), early_exits=len(exits),
+                    false_early_exits=len(wrong), false_per_exit=len(wrong)/len(exits) if exits else None,
+                    fixable_any=sum(any(p[m + "_ex"] for m in baselines) for p in wrong),
+                    **{m: sum(p[m + "_ex"] for p in wrong) for m in baselines})
+
     paired = read_json(folder / "paired_questions.json")
     for model in sorted({p["model"] for p in paired}):
         rows = [p for p in paired if p["model"] == model]
         exits = [p for p in rows if p["effective_difficulty"] == "easy"]
-        wrong = [p for p in exits if not p[cfg.ZERO + "_ex"]]
         for p in exits:
             false_exit = not p[cfg.ZERO + "_ex"]
             details.append(dict(model=model, pool=p["pool"], question_id=p["question_id"],
-                                false_early_exit=false_exit,
+                                gold_difficulty=p["gold_difficulty"], false_early_exit=false_exit,
                                 **{m: bool(false_exit and p[m + "_ex"]) for m in baselines}))
-        totals.append(dict(model=model, pool=rows[0]["pool"], questions=len(rows), early_exits=len(exits),
-                           false_early_exits=len(wrong), false_per_exit=len(wrong)/len(exits) if exits else None,
-                           fixable_any=sum(any(p[m + "_ex"] for m in baselines) for p in wrong),
-                           **{m: sum(p[m + "_ex"] for p in wrong) for m in baselines}))
+        pool = rows[0]["pool"]
+        totals.append(summarize(model, pool, rows))
+        for band in GOLD:
+            subset = [p for p in rows if p["gold_difficulty"] == band]
+            by_gold.append(dict(gold_difficulty=band, **summarize(model, pool, subset)))
+    save("false_early_exit_by_gold", by_gold)
     save("false_early_exit_summary", totals)
     save("early_exit_details", details)
