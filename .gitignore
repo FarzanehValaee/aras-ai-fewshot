@@ -39,4 +39,6 @@ Thumbs.db
 /pools/*_checkpoint/
 /result_calibration/
 /results_bird/
+/results_spider2/
+/pools/spider2_lite_*.json
 /pools/bird_dev_*.json
